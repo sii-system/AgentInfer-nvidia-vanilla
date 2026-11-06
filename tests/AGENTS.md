@@ -1,6 +1,7 @@
 # 验证入口
 
 - cpp/test_cache.cpp：block、分组缓存、前缀、回收和在途保护。
+- cpp/radix_stress.cpp：Radix Tree 与 block 分配的压力和计时检查，按需运行，不纳入默认 CTest。
 - cpp/test_scheduler.cpp：真实 CPU 请求的组批、退休、取消与缓存复用。
 - python/test_schemas.py：API 参数校验。
 - integration/test_workers.py：真实 tokenizer 的 C++ 分词与增量解码，需要 TEST_TOKENIZER。
@@ -9,3 +10,12 @@
 - integration/weight_cache_smoke.py：真实权重小切片与 CUDA IPC，需要 TEST_CHECKPOINT 及两张空闲卡。
 
 C++ 使用 ctest，Python 使用 pytest，独立权重脚本直接执行。构建与运行验证在独立远端目录，产物及临时目录放 tmp/。具体后端补充模型数值、通信和完整 API 验证，见 [扩展指南](../docs/extending.md)。
+
+缓存压力检查：
+
+```bash
+cmake --build build/native --target test_radix_stress
+build/native/cpp/test_radix_stress 4096 100 256 128 4 16
+```
+
+参数依次为页数、请求数、上下文长度、共享前缀长度、在途请求数、每页 token 数。

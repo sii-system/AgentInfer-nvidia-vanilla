@@ -11,6 +11,7 @@
 #include <vector>
 
 using Clock = std::chrono::steady_clock;
+// 缓存压力与计时检查，按需运行。
 static double micros(Clock::time_point start) {
   return std::chrono::duration<double, std::micro>(Clock::now() - start).count();
 }

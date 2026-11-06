@@ -6,7 +6,7 @@
 - 请求路由、调度、缓存和实例编排：[C++ 入口](cpp/AGENTS.md)。
 - 模型、服务及压测参数：[配置入口](configs/AGENTS.md)。
 - 构建、启动和同步：[脚本入口](scripts/AGENTS.md)。
-- 功能与数值验证：[测试入口](tests/AGENTS.md)；独立缓存压测：[基准入口](benchmarks/AGENTS.md)。
+- 功能、数值与缓存压力检查：[测试入口](tests/AGENTS.md)；模型推理压测：[基准入口](benchmarks/AGENTS.md)。
 - 架构与扩展：[文档索引](docs/AGENTS.md)。
 - 环境与运行命令：[README](README.md)；远端环境与路径：[REMOTE](REMOTE.md)。
 
