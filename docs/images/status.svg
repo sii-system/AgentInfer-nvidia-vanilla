@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="454" height="44" viewBox="0 0 454 44" role="img" aria-labelledby="title">
+  <title id="title">STATUS: IN DEVELOPMENT</title>
+  <path fill="#555" d="M0 0H124V44H0z"/>
+  <path fill="#e4dfd3" d="M124 0H454V44H124z"/>
+  <g fill="#fff" font-family="DejaVu Sans, Verdana, sans-serif" text-anchor="middle">
+    <text x="62" y="28" font-size="15" letter-spacing="2.6">STATUS</text>
+    <text x="289" y="28" fill="#20252b" font-size="17" font-weight="700" letter-spacing="2.1">IN DEVELOPMENT</text>
+  </g>
+</svg>

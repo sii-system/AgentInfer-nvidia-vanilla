@@ -1,0 +1,9 @@
+# 文档索引
+
+- [extending.md](extending.md)：基类职责、派生与后端组装的最短路径。
+- [runtime.md](runtime.md)：进程边界、请求流转、结果退休和取消。
+- [cache.md](cache.md)：逻辑分组、物理池、视图与状态恢复。
+- [weight_cache.md](weight_cache.md)：可选 RAM 权重 daemon 与 CUDA IPC。
+- [context_disclosure.md](context_disclosure.md)：目录导航与渐进式披露。
+
+目录入口只放职责和边界，目标后端的实现与测量记录随对应开发维护。

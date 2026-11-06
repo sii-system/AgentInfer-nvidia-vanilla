@@ -1,0 +1,27 @@
+cmake_minimum_required(VERSION 3.26)
+project(agent_infer LANGUAGES C CXX)
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+find_package(Python 3.11 COMPONENTS Interpreter Development.Module REQUIRED)
+execute_process(COMMAND "${Python_EXECUTABLE}" -m nanobind --cmake_dir
+  OUTPUT_VARIABLE nanobind_DIR OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
+find_package(nanobind CONFIG REQUIRED)
+set(TOKENIZERS_DIR "${CMAKE_SOURCE_DIR}/third_party/tokenizers-cpp" CACHE PATH "tokenizers-cpp 源码目录")
+set(MSGPACK_USE_BOOST OFF CACHE BOOL "" FORCE)
+set(MSGPACK_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+set(SPM_ENABLE_SHARED OFF CACHE BOOL "" FORCE)
+set(TOKENIZERS_LIBRARY_DIR "" CACHE PATH "已有 tokenizers-cpp 静态库目录")
+if(TOKENIZERS_LIBRARY_DIR)
+  add_library(tokenizers_cpp STATIC IMPORTED)
+  set_target_properties(tokenizers_cpp PROPERTIES
+    IMPORTED_LOCATION "${TOKENIZERS_LIBRARY_DIR}/libtokenizers_cpp.a"
+    INTERFACE_INCLUDE_DIRECTORIES "${TOKENIZERS_DIR}/include"
+    INTERFACE_LINK_LIBRARIES "${TOKENIZERS_LIBRARY_DIR}/libtokenizers_c.a;${TOKENIZERS_LIBRARY_DIR}/sentencepiece/src/libsentencepiece.a;${CMAKE_DL_LIBS}")
+else()
+  add_subdirectory(${TOKENIZERS_DIR} third_party/tokenizers EXCLUDE_FROM_ALL)
+endif()
+find_library(ZMQ_LIBRARY zmq REQUIRED)
+find_path(ZMQ_INCLUDE_DIR zmq.h REQUIRED)
+enable_testing()
+add_subdirectory(cpp)

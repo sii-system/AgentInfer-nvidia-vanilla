@@ -1,0 +1,5 @@
+base_url: http://127.0.0.1:8000
+requests: 8
+concurrency: 4
+max_tokens: 16
+prompt: "介绍一下大语言模型推理引擎的调度。"

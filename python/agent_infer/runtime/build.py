@@ -1,0 +1,46 @@
+import sys
+
+from agent_infer.runtime.topology import InstanceSpec
+
+
+def validate_dp_tp(config):
+    world, model = config["tp_size"], config["model_config"]
+    assert config["dp_size"] > 0 and world > 0
+    assert model["num_attention_heads"] % world == 0
+    kv = model["num_key_value_heads"]
+    assert kv % world == 0 or world % kv == 0
+    assert model["intermediate_size"] % world == 0
+    assert model["vocab_size"] % world == 0
+
+
+def build_instances(config, devices):
+    validate_dp_tp(config)
+    tp = config["tp_size"]
+    assert len(devices) >= config["dp_size"] * tp, "可见 GPU 数量不足 dp_size × tp_size"
+    instances = []
+    for instance in range(config["dp_size"]):
+        port = config["distributed_port"] + instance
+        local = config | {"instance_id": instance, "distributed_port": port}
+        command = (sys.executable, "-m", "torch.distributed.run", "--nnodes=1",
+                   f"--nproc-per-node={tp}", f"--master-port={port}",
+                   "--module", "agent_infer.runtime.rank_worker")
+        instances.append(InstanceSpec(instance, tuple(devices[instance * tp:(instance + 1) * tp]), local, command))
+    return instances
+
+
+def build_rank(config, context):
+    from agent_infer._runtime import VanillaDPTPInstance, RankChannel
+    from agent_infer.runtime.config import endpoints
+    from agent_infer.runtime.engine.vanilla_engine import VanillaEngine
+    from agent_infer.runtime.rank_worker import VanillaDPTPRankWorker
+
+    validate_dp_tp(config)
+    assert context.world_size == config["tp_size"]
+    ep = endpoints(config)
+    controller = (VanillaDPTPInstance(ep["instance"], ep["detokenize"], ep["ready"],
+                                     context.instance_id, context.world_size)
+                  if context.rank == 0 else RankChannel(ep["instance"], context.rank))
+    if context.rank == 0:
+        controller.pending_limit(config.get("pending_limit", 2))
+    engine = VanillaEngine(config, context.rank, context.world_size, context.groups["tp"])
+    return VanillaDPTPRankWorker(context, engine.cache_pool.scheduler(config), engine), controller

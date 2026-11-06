@@ -1,0 +1,11 @@
+# GPU 执行
+
+[base.py](base.py) 定义 Engine 接口：forward、wait_result、close。具体实现负责模型、Tensor、物理缓存、GPU metadata、通信及完成等待；sample、CUDA stream 和 Graph 策略按目标实现。
+
+[vanilla_engine.py](vanilla_engine.py) 提供 VanillaEngine：单 CUDA 流提交、pinned metadata、forward/sample 分离与逐轮事件等待；默认使用 VanillaModel，模型计算与缓存绑定可派生替换。
+
+[decode_graph.py](decode_graph.py) 为每个实际 decode batch size 捕获固定输入与页表的模型前向，默认开启；metadata/planning、sample 和 D2H 在图外，prefill 与混合批次使用 eager。关闭通信组前先释放图。
+
+异步源缓冲、结果和完成事件由逐轮上下文保活，完成后才能退休计划与释放缓存。关闭时先结束 GPU 工作，再销毁通信资源。
+
+组件接入见 [扩展指南](../../../../docs/extending.md)，CPU 与 GPU 的边界见 [运行时说明](../../../../docs/runtime.md)。

@@ -1,0 +1,11 @@
+tmp/
+build/
+.venv/
+__pycache__/
+.pytest_cache/
+*.egg-info/
+*.so
+third_party/*
+!third_party/README.md
+assets/
+REMOTE.md

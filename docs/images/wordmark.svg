@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="320" viewBox="0 0 1280 320" role="img" aria-labelledby="title description">
+  <title id="title">Agent Infer Vanilla</title>
+  <desc id="description">Centered geometric lettering in white and warm ivory on a solid dark background.</desc>
+  <defs>
+    <path id="a" d="M4 66 24 6 44 66 M11 46H37"/>
+    <path id="g" d="M44 16 34 6H14L4 16V56L14 66H34L44 56V38H26"/>
+    <path id="e" d="M44 6H4V66H44 M4 36H36"/>
+    <path id="n" d="M4 66V6L44 66V6"/>
+    <path id="t" d="M2 6H46 M24 6V66"/>
+    <path id="i" d="M8 6H40 M24 6V66 M8 66H40"/>
+    <path id="f" d="M44 6H4V66 M4 36H36"/>
+    <path id="r" d="M4 66V6H32L44 18V28L32 40H4 M28 40 46 66"/>
+    <path id="v" d="M4 6 24 66 44 6"/>
+    <path id="l" d="M4 6V66H44"/>
+  </defs>
+
+  <rect width="1280" height="320" fill="#0d1117"/>
+
+  <g transform="translate(335 61) scale(.96)" fill="none" stroke="#f3f4f6" stroke-width="4.6" stroke-linecap="square" stroke-linejoin="bevel">
+    <use href="#a"/>
+    <use href="#g" x="62"/>
+    <use href="#e" x="124"/>
+    <use href="#n" x="186"/>
+    <use href="#t" x="248"/>
+    <use href="#i" x="338"/>
+    <use href="#n" x="400"/>
+    <use href="#f" x="462"/>
+    <use href="#e" x="524"/>
+    <use href="#r" x="586"/>
+  </g>
+
+  <g transform="translate(335 164) scale(1.43)" fill="none" stroke="#e4dfd3" stroke-width="7.4" stroke-linecap="square" stroke-linejoin="bevel">
+    <use href="#v"/>
+    <use href="#a" x="66"/>
+    <use href="#n" x="132"/>
+    <use href="#i" x="198"/>
+    <use href="#l" x="254"/>
+    <use href="#l" x="316"/>
+    <use href="#a" x="378"/>
+  </g>
+
+</svg>
