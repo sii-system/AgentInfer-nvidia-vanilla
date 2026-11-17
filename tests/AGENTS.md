@@ -3,6 +3,7 @@
 - cpp/test_cache.cpp：block、分组缓存、前缀、回收和在途保护。
 - cpp/radix_stress.cpp：Radix Tree 与 block 分配的压力和计时检查，按需运行，不纳入默认 CTest。
 - cpp/test_scheduler.cpp：真实 CPU 请求的组批、退休、取消与缓存复用。
+- cpp/test_detokenizer.cpp：真实 tokenizer 的增量解码、stop 和终态检查；手动构建 test_detokenizer 后传入 tokenizer.json，追加 --bench 比较长序列解码性能。
 - python/test_schemas.py：API 参数校验。
 - integration/test_workers.py：真实 tokenizer 的 C++ 分词与增量解码，需要 TEST_TOKENIZER。
 - correctness/test_sampling.py：GPU 采样数值。

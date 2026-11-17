@@ -45,9 +45,8 @@ def test_cpp_tokenizer_matches_huggingface(prompt, tokenizer_path):
         context.destroy(linger=0)
 
 
-@pytest.mark.parametrize("stop, expected", [([], "你好🙂STOP结束"), (["STOP"], "你好🙂"),
-                                          (["结束"], "你好🙂STOP")])
-def test_incremental_detokenizer_unicode_and_stop(stop, expected, tokenizer_path):
+@pytest.fixture
+def detokenizer(tokenizer_path):
     context = zmq.Context()
     input = context.socket(zmq.PUSH)
     output = context.socket(zmq.PULL)
@@ -61,24 +60,84 @@ def test_incremental_detokenizer_unicode_and_stop(stop, expected, tokenizer_path
     process = subprocess.Popen([str(BIN / "infer_detokenizer"), tokenizer_path,
                                 in_ep, out_ep, cancel_ep])
     try:
-        ids = Tokenizer.from_file(tokenizer_path).encode("你好🙂STOP结束", add_special_tokens=False).ids
-        for token in ids:
-            input.send(msgpack.packb({"uid": "unicode", "token_ids": [token],
-                                     "runtime": {"request": {"api": {"stop": stop}}}}))
-        input.send(msgpack.packb({"uid": "unicode", "finish_reason": "length",
-                                 "runtime": {"state": "length", "request": {"api": {"stop": stop}}}}))
-        pieces = []
-        while True:
-            message = msgpack.unpackb(output.recv(), raw=False)
-            pieces.append(message["delta"])
-            if message["finish_reason"]:
-                assert message["finish_reason"] == ("stop" if stop else "length")
-                assert message["runtime"]["state"] == message["finish_reason"]
-                break
-        assert "".join(pieces) == expected
-        if stop:
-            assert msgpack.unpackb(cancel.recv(), raw=False)["kind"] == "stop"
+        yield input, output, cancel
     finally:
         process.terminate()
         process.wait(timeout=10)
         context.destroy(linger=0)
+
+
+@pytest.mark.parametrize("text, stop, expected", [
+    ("你好🙂STOP结束", [], "你好🙂STOP结束"),
+    ("你好🙂STOP结束", ["STOP"], "你好🙂"),
+    ("你好🙂STOP结束", ["结束"], "你好🙂STOP"),
+    ("你好🙂STOP结束", ["TOP", "STOP"], "你好🙂"),
+    ("你好🙂STOP结束", ["STOP结束-longer", "STOP"], "你好🙂"),
+    ("你好🙂ST", ["STOP"], "你好🙂ST"),
+    ("ABABA", ["ABAB", "ABA"], ""),
+    ("replacement � inside �", [], "replacement � inside �"),
+    (" leading  spaces\n\tend ", [], " leading  spaces\n\tend "),
+    ("<|im_start|>assistant\n你好<|im_end|>", [], "assistant\n你好"),
+])
+@pytest.mark.parametrize("batch", [1, 4])
+@pytest.mark.parametrize("reason", ["length", "cancelled"])
+def test_incremental_detokenizer_unicode_and_stop(text, stop, expected, batch, reason,
+                                                tokenizer_path, detokenizer):
+    input, output, cancel = detokenizer
+    ids = Tokenizer.from_file(tokenizer_path).encode(text, add_special_tokens=False).ids
+    for start in range(0, len(ids), batch):
+        input.send(msgpack.packb({"uid": "unicode", "token_ids": ids[start:start + batch],
+                                 "runtime": {"request": {"api": {"stop": stop}}}}))
+    input.send(msgpack.packb({"uid": "unicode", "finish_reason": reason,
+                             "runtime": {"state": reason, "request": {"api": {"stop": stop}}}}))
+    pieces = []
+    while True:
+        message = msgpack.unpackb(output.recv(), raw=False)
+        pieces.append(message["delta"])
+        if message["finish_reason"]:
+            assert message["finish_reason"] == ("stop" if expected != text and stop else reason)
+            assert message["runtime"]["state"] == message["finish_reason"]
+            break
+    assert "".join(pieces) == expected
+    if expected != text and stop:
+        assert msgpack.unpackb(cancel.recv(), raw=False)["kind"] == "stop"
+    complete = msgpack.unpackb(cancel.recv(), raw=False)
+    assert complete["kind"] == "complete"
+    assert complete["api"]["uid"] == "unicode"
+
+
+def test_detokenizer_interleaving_and_retirement(tokenizer_path, detokenizer):
+    input, output, cancel = detokenizer
+    tokenizer = Tokenizer.from_file(tokenizer_path)
+    ids = tokenizer.encode("你好🙂STOP后续", add_special_tokens=False).ids
+    pieces = {"stopped": [], "other": []}
+    for token in ids:
+        for uid, stop in [("stopped", ["STOP"]), ("other", [])]:
+            input.send(msgpack.packb({"uid": uid, "token_ids": [token],
+                                     "runtime": {"request": {"api": {"stop": stop}}}}))
+    envelope = msgpack.unpackb(cancel.recv(), raw=False)
+    assert envelope["kind"] == "stop" and envelope["api"]["uid"] == "stopped"
+    # 另一 UID 的末条输出确认前面的输入已处理完，stop 后仍未发送 complete。
+    while len(pieces["other"]) < len(ids):
+        message = msgpack.unpackb(output.recv(), raw=False)
+        assert not message["finish_reason"]
+        pieces[message["uid"]].append(message["delta"])
+    assert not cancel.poll(0)
+    for uid in pieces:
+        input.send(msgpack.packb({"uid": uid, "finish_reason": "cancelled"}))
+    finished = {}
+    while len(finished) < 2:
+        message = msgpack.unpackb(output.recv(), raw=False)
+        pieces[message["uid"]].append(message["delta"])
+        finished[message["uid"]] = message["finish_reason"]
+    assert finished == {"stopped": "stop", "other": "cancelled"}
+    assert "".join(pieces["stopped"]) == "你好🙂"
+    assert "".join(pieces["other"]) == "你好🙂STOP后续"
+    for uid in pieces:
+        envelope = msgpack.unpackb(cancel.recv(), raw=False)
+        assert envelope["kind"] == "complete" and envelope["api"]["uid"] == uid
+    # 退休后复用 UID，必须创建独立的新解码状态。
+    input.send(msgpack.packb({"uid": "stopped", "token_ids": ids, "finish_reason": "length"}))
+    message = msgpack.unpackb(output.recv(), raw=False)
+    assert message["delta"] == "你好🙂STOP后续" and message["finish_reason"] == "length"
+    assert msgpack.unpackb(cancel.recv(), raw=False)["kind"] == "complete"
