@@ -23,15 +23,6 @@ static uint64_t fingerprint(const std::vector<int>& tokens, int begin, int size)
   for (int i = begin; i < begin + size; ++i) hash = (hash ^ uint32_t(tokens[i])) * 1099511628211ULL;
   return hash;
 }
-static int evict(infer::RadixTree& tree, infer::BlockPool& allocator, int needed) {
-  int before = allocator.available();
-#ifdef RADIX_BASELINE
-  while (allocator.available() - before < needed && tree.evict()) {}
-#else
-  tree.evict(needed);
-#endif
-  return allocator.available() - before;
-}
 static double percentile(std::vector<double> values, double fraction) {
   if (values.empty()) return 0;
   std::sort(values.begin(), values.end());
@@ -85,7 +76,7 @@ int main(int argc, char** argv) {
     bool pressure = needed > allocator.available();
     if (pressure) {
       phase = Clock::now();
-      released += evict(tree, allocator, needed - allocator.available());
+      released += tree.evict(needed - allocator.available());
       eviction.push_back(micros(phase));
     }
     check(allocator.available() >= needed);
@@ -106,7 +97,7 @@ int main(int argc, char** argv) {
         check(content[live.pages[j]] == fingerprint(live.tokens, j * page_size, page_size));
   }
   while (!active.empty()) retire();
-  evict(tree, allocator, capacity);
+  tree.evict(capacity);
   check(allocator.available() == capacity && retired == uint64_t(iterations) && !pressured.empty());
   for (int i = 0; i < capacity; ++i) check(allocator.references(i) == 0);
   double elapsed_s = micros(started) / 1e6;

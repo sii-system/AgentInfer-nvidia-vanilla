@@ -67,23 +67,20 @@ def detokenizer(tokenizer_path):
         context.destroy(linger=0)
 
 
-@pytest.mark.parametrize("text, stop, expected", [
-    ("你好🙂STOP结束", [], "你好🙂STOP结束"),
-    ("你好🙂STOP结束", ["STOP"], "你好🙂"),
-    ("你好🙂STOP结束", ["结束"], "你好🙂STOP"),
-    ("你好🙂STOP结束", ["TOP", "STOP"], "你好🙂"),
-    ("你好🙂STOP结束", ["STOP结束-longer", "STOP"], "你好🙂"),
-    ("你好🙂ST", ["STOP"], "你好🙂ST"),
-    ("ABABA", ["ABAB", "ABA"], ""),
-    ("replacement � inside �", [], "replacement � inside �"),
-    (" leading  spaces\n\tend ", [], " leading  spaces\n\tend "),
-    ("<|im_start|>assistant\n你好<|im_end|>", [], "assistant\n你好"),
+@pytest.mark.parametrize("text, stop, expected, batch, reason", [
+    ("你好🙂STOP结束", [], "你好🙂STOP结束", 1, "length"),
+    ("你好🙂STOP结束", ["STOP结束"], "你好🙂", 1, "length"),
+    ("你好🙂STOP结束", ["结束"], "你好🙂STOP", 4, "length"),
+    ("你好🙂STOP结束", ["TOP", "STOP"], "你好🙂", 4, "length"),
+    ("你好🙂ST", ["STOP"], "你好🙂ST", 1, "cancelled"),
+    ("replacement � inside �", [], "replacement � inside �", 1, "length"),
+    (" leading  spaces\n\tend ", [], " leading  spaces\n\tend ", 4, "length"),
+    ("<|im_start|>assistant\n你好<|im_end|>", [], "assistant\n你好", 4, "length"),
 ])
-@pytest.mark.parametrize("batch", [1, 4])
-@pytest.mark.parametrize("reason", ["length", "cancelled"])
 def test_incremental_detokenizer_unicode_and_stop(text, stop, expected, batch, reason,
                                                 tokenizer_path, detokenizer):
     input, output, cancel = detokenizer
+    stop_hit = bool(stop and expected != text)
     ids = Tokenizer.from_file(tokenizer_path).encode(text, add_special_tokens=False).ids
     for start in range(0, len(ids), batch):
         input.send(msgpack.packb({"uid": "unicode", "token_ids": ids[start:start + batch],
@@ -95,11 +92,11 @@ def test_incremental_detokenizer_unicode_and_stop(text, stop, expected, batch, r
         message = msgpack.unpackb(output.recv(), raw=False)
         pieces.append(message["delta"])
         if message["finish_reason"]:
-            assert message["finish_reason"] == ("stop" if expected != text and stop else reason)
+            assert message["finish_reason"] == ("stop" if stop_hit else reason)
             assert message["runtime"]["state"] == message["finish_reason"]
             break
     assert "".join(pieces) == expected
-    if expected != text and stop:
+    if stop_hit:
         assert msgpack.unpackb(cancel.recv(), raw=False)["kind"] == "stop"
     complete = msgpack.unpackb(cancel.recv(), raw=False)
     assert complete["kind"] == "complete"

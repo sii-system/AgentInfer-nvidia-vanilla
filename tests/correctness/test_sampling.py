@@ -7,19 +7,23 @@ pytestmark = pytest.mark.gpu
 
 
 def test_greedy_and_top_k_one_choose_maximum():
-    logits = torch.randn(32, 1024, device="cuda")
-    temperatures = torch.ones(32, device="cuda")
-    temperatures[:16] = 0
-    actual = sample(logits, temperatures, torch.ones(32, device="cuda"),
-                    torch.ones(32, device="cuda", dtype=torch.int32))
+    logits = torch.full((128, 1024), -20.0, device="cuda")
+    # 两个最大 logit 接近，即使按最低 temperature 缩放，随机采样仍可能选到次大值。
+    logits[:, 0], logits[:, 1] = 0, 1e-6
+    logits[64:, 1] = 1
+    temperatures = torch.ones(128, device="cuda")
+    top_k = torch.ones(128, device="cuda", dtype=torch.int32)
+    temperatures[:64] = 0
+    top_k[:64] = 0
+    actual = sample(logits, temperatures, torch.ones(128, device="cuda"), top_k)
     torch.testing.assert_close(actual, logits.argmax(-1))
 
 
 def test_top_p_limits_high_probability_support():
-    logits = torch.zeros(32, 1024, device="cuda")
-    logits[:, 0] = 20
-    actual = sample(logits, torch.ones(32, device="cuda"), torch.full((32,), 0.8, device="cuda"),
-                    torch.zeros(32, device="cuda", dtype=torch.int32))
+    logits = torch.full((128, 1024), float("-inf"), device="cuda")
+    logits[:, :3] = torch.tensor([0.6, 0.3, 0.1], device="cuda").log()
+    actual = sample(logits, torch.ones(128, device="cuda"), torch.full((128,), 0.5, device="cuda"),
+                    torch.zeros(128, device="cuda", dtype=torch.int32))
     assert torch.all(actual == 0).item()
 
 
