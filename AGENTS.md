@@ -14,4 +14,4 @@
 
 只用文件编辑工具修改源码。所有中间产物放入本仓库 `tmp/`，并设置 `TMPDIR`。本地为源码真源，远端用于编译与测试；每次同步完整源码副本，第三方依赖和构建产物留在远端。
 
-迭代开发时，若host memory充足，建议使用AgentInfer-nvidia-vanilla/python/agent_infer/utils/weight_cache下的weight cache组件在内存中缓存权重以快速加载。
+迭代开发时，可用 [host cache 和 device cache](docs/weight_cache.md) 加速加载。Host cache 复用 RAM 原始权重，device cache 为固定部署复用 HBM 权重。

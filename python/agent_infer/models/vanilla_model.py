@@ -20,15 +20,23 @@ def random_model(config):
 
 class VanillaModel:
     # 采用 Qwen3-0.6B 结构，提供默认 Dense decoder-only 前向与 TP 权重切片。
-    def __init__(self, config, rank=0, world=1, group=None):
+    weight_layout_version = 1
+
+    def __init__(self, config, rank=0, world=1, group=None, weights=None):
         self.config, self.rank, self.world, self.group = config, rank, world, group
-        c = config
-        h, d = c["hidden_size"], c["head_dim"]
-        self.q_heads = c["num_attention_heads"] // world
-        self.kv_heads = max(1, c["num_key_value_heads"] // world)
-        kv_rank = rank if c["num_key_value_heads"] >= world else rank // (world // c["num_key_value_heads"])
-        self.local_vocab = c["vocab_size"] // world
+        self.q_heads = config["num_attention_heads"] // world
+        self.kv_heads = max(1, config["num_key_value_heads"] // world)
+        self.local_vocab = config["vocab_size"] // world
         self.vocab_start = rank * self.local_vocab
+        self.bind_weights(self.load_weights(config, rank, world) if weights is None else weights)
+
+    @staticmethod
+    def load_weights(c, rank, world):
+        d = c["head_dim"]
+        q_heads = c["num_attention_heads"] // world
+        kv_heads = max(1, c["num_key_value_heads"] // world)
+        kv_rank = rank if c["num_key_value_heads"] >= world else rank // (world // c["num_key_value_heads"])
+        local_vocab = c["vocab_size"] // world
         width = c["intermediate_size"] // world
         with ExitStack() as stack:
             loader = (stack.enter_context(open_checkpoint_loader(c["checkpoint_path"]))
@@ -43,26 +51,38 @@ class VanillaModel:
                     tensor = tensor.narrow(axis, start, size)
                 return tensor.to("cuda").contiguous()
 
-            self.embedding = weight("model.embed_tokens.weight", 0, self.vocab_start, self.local_vocab)
-            self.lm_head = (self.embedding if c["tie_word_embeddings"] else
-                            weight("lm_head.weight", 0, self.vocab_start, self.local_vocab))
-            self.final_norm = weight("model.norm.weight")
-            self.layers = []
+            vocab_start = rank * local_vocab
+            weights = {"embedding": weight("model.embed_tokens.weight", 0, vocab_start, local_vocab),
+                       "final_norm": weight("model.norm.weight")}
+            if not c["tie_word_embeddings"]:
+                weights["lm_head"] = weight("lm_head.weight", 0, vocab_start, local_vocab)
             for i in range(c["num_hidden_layers"]):
                 prefix = f"model.layers.{i}."
-                q = weight(prefix + "self_attn.q_proj.weight", 0, rank * self.q_heads * d, self.q_heads * d)
-                k = weight(prefix + "self_attn.k_proj.weight", 0, kv_rank * self.kv_heads * d, self.kv_heads * d)
-                v = weight(prefix + "self_attn.v_proj.weight", 0, kv_rank * self.kv_heads * d, self.kv_heads * d)
-                self.layers.append(SimpleNamespace(
+                q = weight(prefix + "self_attn.q_proj.weight", 0, rank * q_heads * d, q_heads * d)
+                k = weight(prefix + "self_attn.k_proj.weight", 0, kv_rank * kv_heads * d, kv_heads * d)
+                v = weight(prefix + "self_attn.v_proj.weight", 0, kv_rank * kv_heads * d, kv_heads * d)
+                layer = dict(
                     qkv=torch.cat((q, k, v)),
-                    o=weight(prefix + "self_attn.o_proj.weight", 1, rank * self.q_heads * d, self.q_heads * d),
+                    o=weight(prefix + "self_attn.o_proj.weight", 1, rank * q_heads * d, q_heads * d),
                     q_norm=weight(prefix + "self_attn.q_norm.weight"),
                     k_norm=weight(prefix + "self_attn.k_norm.weight"),
                     input_norm=weight(prefix + "input_layernorm.weight"),
                     post_norm=weight(prefix + "post_attention_layernorm.weight"),
                     gate=weight(prefix + "mlp.gate_proj.weight", 0, rank * width, width),
                     up=weight(prefix + "mlp.up_proj.weight", 0, rank * width, width),
-                    down=weight(prefix + "mlp.down_proj.weight", 1, rank * width, width)))
+                    down=weight(prefix + "mlp.down_proj.weight", 1, rank * width, width))
+                weights.update((f"{i}.{name}", tensor) for name, tensor in layer.items())
+        return weights
+
+    def bind_weights(self, weights):
+        self.embedding = weights["embedding"]
+        self.lm_head = self.embedding if self.config["tie_word_embeddings"] else weights["lm_head"]
+        self.final_norm = weights["final_norm"]
+        self.layers = [SimpleNamespace() for _ in range(self.config["num_hidden_layers"])]
+        for key, tensor in weights.items():
+            if "." in key:
+                layer, name = key.split(".", 1)
+                setattr(self.layers[int(layer)], name, tensor)
 
     @staticmethod
     def cache_groups(config, world):

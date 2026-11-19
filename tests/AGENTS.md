@@ -8,7 +8,8 @@
 - integration/test_workers.py：真实 tokenizer 的 C++ 分词与增量解码，需要 TEST_TOKENIZER。
 - correctness/test_sampling.py：GPU 采样数值。
 - correctness/vanilla_check.py：短序列同步/异步、eager/graph（B1/B2 与跨页）、Transformers 参考和 TP 对照，单卡运行后再以 TP2 运行同一脚本。
-- integration/weight_cache_smoke.py：真实权重小切片与 CUDA IPC，需要 TEST_CHECKPOINT 及两张空闲卡。
+- integration/host_weight_cache_smoke.py：真实权重小切片与 CUDA IPC，需要 TEST_CHECKPOINT 及两张空闲卡。
+- integration/device_weight_cache_smoke.py：真实 Qwen3-0.6B 的 HBM 常驻、加载、推理以及 rank 崩溃后重载，可用 TP1 或 TP2。
 
 C++ 使用 ctest，Python 使用 pytest，独立权重脚本直接执行。构建与运行验证在独立远端目录，产物及临时目录放 tmp/。具体后端补充模型数值、通信和完整 API 验证，见 [扩展指南](../docs/extending.md)。
 

@@ -20,7 +20,8 @@ gpu = ["torch>=2.9", "safetensors>=0.6", "cuda-bindings>=13",
 [project.scripts]
 agent-infer = "agent_infer.api.server:main"
 agent-infer-bench = "agent_infer.bench.benchmark:main"
-agent-infer-weight-cache = "agent_infer.utils.weight_cache.__main__:main"
+agent-infer-host-weight-cache = "agent_infer.utils.weight_cache.host_weight_cache.__main__:main"
+agent-infer-device-weight-cache = "agent_infer.runtime.weight_cache:main"
 
 [dependency-groups]
 dev = ["pytest>=8", "scikit-build-core>=0.11", "nanobind>=2.9", "cmake>=3.26", "ninja>=1.11"]

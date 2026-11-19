@@ -8,9 +8,10 @@ import traceback
 from cuda.bindings import driver, runtime
 import torch
 
-from .ipc import check, open_handle
-from .protocol import VERSION, receive, send, span_bytes
+from .protocol import VERSION, span_bytes
 from .storage import Storage
+from ..cuda_ipc import check, open_handle
+from ..weight_cache_rpc import receive, send
 
 
 class Daemon:

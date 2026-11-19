@@ -8,4 +8,6 @@
 
 异步源缓冲、结果和完成事件由逐轮上下文保活，完成后才能退休计划与释放缓存。关闭时先结束 GPU 工作，再销毁通信资源。
 
+使用 device cache 时 Engine 持有权重租约。关闭顺序为等待推理流、销毁 CUDA Graph、释放模型 Tensor、关闭 IPC 映射并归还租约。
+
 组件接入见 [扩展指南](../../../../docs/extending.md)，CPU 与 GPU 的边界见 [运行时说明](../../../../docs/runtime.md)。

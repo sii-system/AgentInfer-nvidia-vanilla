@@ -1,16 +1,7 @@
-# 常驻权重缓存
+# 权重缓存工具
 
-daemon 保存原始 memfd RAM，锁页并长期保留 CUDA host 注册。rank 自己分配 GPU Tensor，导出 allocation 句柄；daemon 用 IPC 映射后直接上传。
+- [host_weight_cache](host_weight_cache/AGENTS.md)：host daemon 缓存 RAM 原始权重，上传到 rank 分配的 GPU Tensor。
+- [device_weight_cache](device_weight_cache/AGENTS.md)：device daemon 持有 HBM 权重，rank 通过 CUDA IPC 直接映射。
+- [cuda_ipc.py](cuda_ipc.py) 与 [weight_cache_rpc.py](weight_cache_rpc.py)：两种缓存共用的 CUDA 句柄和 Unix socket 消息工具。
 
-- [storage.py](storage.py)：读取 safetensors、共享 RAM、锁页和 host 注册。
-- [server.py](server.py)：daemon、设备匹配、上传与会话关闭。
-- [client.py](client.py)：CheckpointLoader，接收切片需求、提交目标描述和流依赖。
-- [ipc.py](ipc.py)：CUDA allocation 句柄、offset 与 storage 保活。
-- [protocol.py](protocol.py)：MessagePack 协议、切片形状和目标跨度。
-- [__main__.py](__main__.py)：serve / status / stop 入口。
-
-进程间传句柄和 offset，不传裸指针；设备按 UUID 匹配。原始缓存不预先固定 TP / EP 切片，也不持有完整 GPU 模型副本。
-
-ACK 表示上传和 done 已入队，消费流等待 done 后再用权重。关闭会话先等消费完成、关闭服务端映射，再释放客户端 allocation 保活引用。rank 退出不关闭 daemon。
-
-设置 WEIGHT_CACHE_SOCKET 后正常模型入口选择 IPC；连接失败直接报错。支持范围、命令及基础验证看 [权重缓存说明](../../../../docs/weight_cache.md)。
+工具不导入模型或 runtime。权重切片和布局由模型定义，device daemon 的预加载入口由 runtime 组装。

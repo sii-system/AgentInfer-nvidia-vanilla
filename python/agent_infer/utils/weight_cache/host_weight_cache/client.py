@@ -6,7 +6,8 @@ import time
 import torch
 
 from .ipc import Allocations
-from .protocol import VERSION, receive, send, slice_shape, span_bytes
+from .protocol import VERSION, slice_shape, span_bytes
+from ..weight_cache_rpc import receive, send
 
 
 class CheckpointLoader:
@@ -15,7 +16,7 @@ class CheckpointLoader:
         self.device = torch.cuda.current_device()
         self.ready = torch.cuda.Event(interprocess=True)
         self.ready.record()
-        self.connection = Client(str(address or os.environ["WEIGHT_CACHE_SOCKET"]), family="AF_UNIX")
+        self.connection = Client(str(address or os.environ["HOST_WEIGHT_CACHE_SOCKET"]), family="AF_UNIX")
         send(self.connection, {"operation": "open", "protocol": VERSION,
             "checkpoint": str(Path(path).absolute()),
             "uuid": str(torch.cuda.get_device_properties(self.device).uuid),

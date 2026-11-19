@@ -127,4 +127,4 @@ ctest 覆盖缓存与调度器。真实 tokenizer 进程测试需安装 C++ 可�
 TEST_TOKENIZER=/absolute/path/tokenizer.json .venv/bin/python -m pytest tests/integration/test_workers.py
 ```
 
-轻量 GPU 对照：先以 torchrun 单卡运行 `tests/correctness/vanilla_check.py`，再以两卡运行同一脚本，比较同步/异步、Transformers 参考和固定输入历史下的 TP 数值；每条序列仅生成 6 个 token。GPU 采样验证见 `tests/correctness/test_sampling.py`，权重工具见 [weight_cache](docs/weight_cache.md)。
+轻量 GPU 对照：先以 torchrun 单卡运行 `tests/correctness/vanilla_check.py`，再以两卡运行同一脚本，比较同步/异步、Transformers 参考和固定输入历史下的 TP 数值；每条序列仅生成 6 个 token。GPU 采样验证见 `tests/correctness/test_sampling.py`。RAM 权重缓存、HBM 常驻和重载见 [权重缓存](docs/weight_cache.md)。

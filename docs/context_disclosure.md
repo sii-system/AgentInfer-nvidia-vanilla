@@ -8,7 +8,7 @@
 2. 目录 AGENTS.md：说明本模块做什么、主要文件和需要保留的边界。
 3. 源码与详细文档：需要修改某个功能时再展开；组件关系见 [runtime](runtime.md)，派生与接入见 [extending](extending.md)。
 
-例如，改权重上传：先进入 [Python](../python/agent_infer/AGENTS.md)，再读 [utils](../python/agent_infer/utils/AGENTS.md) 和 [weight_cache](../python/agent_infer/utils/weight_cache/AGENTS.md)，最后打开 client.py / server.py；需要协议与命令时再读 [weight_cache.md](weight_cache.md)。不必同时加载调度、模型和所有性能记录。
+例如，改权重上传时，先进入 [Python](../python/agent_infer/AGENTS.md)，再读 [utils](../python/agent_infer/utils/AGENTS.md) 和 [host_weight_cache](../python/agent_infer/utils/weight_cache/host_weight_cache/AGENTS.md)，最后打开 client.py / server.py。协议与命令见 [权重缓存说明](weight_cache.md)。
 
 AGENTS.md 是可发现的目录入口。是否自动加载由使用的 Agent 工具决定；这里的组织不依赖某个工具一定会自动加载。当前层给出链接，Agent 可以主动按需打开。
 

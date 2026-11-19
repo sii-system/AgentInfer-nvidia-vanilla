@@ -9,8 +9,8 @@ import torch
 
 def open_checkpoint_loader(path):
     # 模型加载层选择后端，工具包只负责存储、IPC 和 GPU 上传。
-    if address := os.environ.get("WEIGHT_CACHE_SOCKET"):
-        from agent_infer.utils.weight_cache import CheckpointLoader as CacheCheckpointLoader
+    if address := os.environ.get("HOST_WEIGHT_CACHE_SOCKET"):
+        from agent_infer.utils.weight_cache.host_weight_cache import CheckpointLoader as CacheCheckpointLoader
 
         return CacheCheckpointLoader(path, address=address)
     return CheckpointLoader(path)

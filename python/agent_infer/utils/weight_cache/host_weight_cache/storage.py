@@ -10,8 +10,8 @@ from cuda.bindings import runtime
 from safetensors import safe_open
 import torch
 
-from .ipc import check
 from .protocol import slice_shape
+from ..cuda_ipc import check
 
 
 def align(value, boundary):
@@ -52,7 +52,7 @@ class Storage:
                     "safetensors_dtype": source.get_slice(name).get_dtype(), "nbytes": nbytes}
                 offset += nbytes
             size = align(offset, mmap.PAGESIZE)
-            fd = os.memfd_create("weight-cache-" + filename.name, os.MFD_CLOEXEC)
+            fd = os.memfd_create("host-weight-cache-" + filename.name, os.MFD_CLOEXEC)
             os.ftruncate(fd, size)
             mapping = mmap.mmap(fd, size, flags=mmap.MAP_SHARED, prot=mmap.PROT_READ | mmap.PROT_WRITE)
             base = torch.frombuffer(mapping, dtype=torch.uint8)

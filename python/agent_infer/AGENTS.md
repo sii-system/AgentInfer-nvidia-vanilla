@@ -8,7 +8,7 @@ Python 连接 HTTP、进程启动与 GPU 后端。C++ 管请求和逻辑缓存�
 - 缓存规格、物理存储和视图：[cache](runtime/cache/AGENTS.md)。
 - 模型接入与权重加载：[models](models/AGENTS.md)。
 - 通用采样、归一化和 metadata：[kernels](kernels/AGENTS.md)。
-- RAM 权重缓存与 CUDA IPC：[utils](utils/AGENTS.md)。
+- RAM / HBM 权重缓存与 CUDA IPC：[utils](utils/AGENTS.md)。
 - HTTP 压测：[bench](bench/AGENTS.md)。
 
 具体模型和后端按任务实现，接入步骤见 [扩展指南](../../docs/extending.md)。

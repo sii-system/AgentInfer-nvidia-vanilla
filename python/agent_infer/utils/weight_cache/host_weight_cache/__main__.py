@@ -1,7 +1,7 @@
 import argparse
 import json
 
-from .protocol import request
+from ..weight_cache_rpc import request
 
 
 def main():

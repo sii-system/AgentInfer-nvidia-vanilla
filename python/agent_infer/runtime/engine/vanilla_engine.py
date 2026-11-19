@@ -1,3 +1,4 @@
+import os
 from types import SimpleNamespace
 
 import flashinfer
@@ -18,8 +19,18 @@ class VanillaEngine(Engine):
         self.config, self.rank, self.world, self.group = config, rank, world, group
         self.stream = torch.cuda.Stream()
         self.stream.wait_stream(torch.cuda.current_stream())
+        self.weight_lease = None
         with torch.cuda.stream(self.stream):
-            self.model = self.model_type(config["model_config"], rank, world, group)
+            model_config = config["model_config"]
+            if address := os.environ.get("DEVICE_WEIGHT_CACHE_SOCKET"):
+                from agent_infer.runtime.weight_cache import deployment_key
+                from agent_infer.utils.weight_cache.device_weight_cache.client import Lease
+
+                key = deployment_key(self.model_type, model_config, world)
+                self.weight_lease = Lease(address, key, rank)
+                self.model = self.model_type(model_config, rank, world, group, weights=self.weight_lease.weights)
+            else:
+                self.model = self.model_type(model_config, rank, world, group)
             self.cache_groups = self.model_type.cache_groups(config, world)
             self.cache_pool = build_pool(config, self.cache_groups)
             self.cache_pool.allocate()
@@ -118,3 +129,7 @@ class VanillaEngine(Engine):
         for graph in self.decode_graphs.values():
             graph.graph.reset()
         self.decode_graphs.clear()
+        if self.weight_lease is not None:
+            del self.model
+            self.weight_lease.close()
+            self.weight_lease = None
