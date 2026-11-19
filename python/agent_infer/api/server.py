@@ -31,8 +31,8 @@ class Runtime:
         self.trace_requests = None
         if "trace_replay" in config:
             rows = load_trace(config["trace_replay"]["path"], config["model_config"]["vocab_size"])
-            self.trace_requests = {key: (index, prompt, len(tokens))
-                                   for index, (key, (prompt, tokens)) in enumerate(rows.items())}
+            self.trace_requests = {key: (index, row.prompt, len(row.output_ids))
+                                   for index, (key, row) in enumerate(rows.items())}
         self.ep = endpoints(config)
         self.context = zmq.asyncio.Context()
         self.tokenize = self.context.socket(zmq.PUSH)

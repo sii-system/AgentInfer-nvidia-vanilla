@@ -128,6 +128,12 @@ API 提供 `/health`、`/v1/models`、`/v1/completions`、`/v1/chat/completions`
 
 压测配置使用 `trace_path` 读取相同的 JSONL。普通服务对照组设 `replay: false`，回放组默认发送回放请求头。两组可配置相同的 `temperature`、`top_p`、`top_k`，并使用记录里的 prompt 和长度。
 
+支持多位置验证的后端可在同一格式里使用 `step_offsets`，例如 `"output_ids":[7,11,42,77],"step_offsets":[1,3,4]`。Prefill 提交 `7`，两个验证轮次分别提交 `[11,42]`、`[77]`。固定宽度的单链每轮最后一个 token 是纠正或 bonus token，接受的候选数等于该段长度减一。Vanilla 会逐 token 消费这条轨迹。
+
+投机后端构造 `TraceReplay(config, last_sampled, verify_width=...)`，仍用 `commit` 提交 prefill 首 token。后端在 draft 候选齐备后，为实际执行的每轮调用一次 `pack_verify`，传入连续 GPU 输入缓冲和 `SampledStep.allocate` 创建的独立暂存缓冲。可在启动时用相同 dtype 和验证宽度调用 `pack_verify(..., warmup=True)` 预编译。这个 kernel 同时打包 target 输入和暂存回放结果。真实验证采样完成后，后端把暂存结果交给原有 GPU 状态更新、D2H 和下一次起草。暂存缓冲由该轮持有，直到消费完成。
+
+`kernels/speculative_sampling.py` 提供单链验证采样。`sample_step` 支持 greedy、target 分布独立采样，以及调用方在 GPU 上指定每轮接受候选数。`rejection_sample` 使用 FlashInfer 处理提供了实际 target 和 draft 分布的随机拒绝采样。给任一入口传入 `staged`，会实际执行采样后直接返回暂存 Tensor。
+
 ### 验证
 
 ```bash

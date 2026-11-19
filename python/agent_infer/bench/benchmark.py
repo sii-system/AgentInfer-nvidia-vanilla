@@ -43,8 +43,8 @@ async def benchmark(config):
     if "trace_path" in config:
         rows = load_trace(config["trace_path"])
         replay = config.get("replay", True)
-        requests = [(prompt, len(tokens), {TRACE_HEADER: key} if replay else {})
-                    for key, (prompt, tokens) in rows.items()][:config["requests"]]
+        requests = [(row.prompt, len(row.output_ids), {TRACE_HEADER: key} if replay else {})
+                    for key, row in rows.items()][:config["requests"]]
         if len(requests) != config["requests"]:
             raise ValueError("trace replay 记录少于 requests")
     else:
