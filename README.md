@@ -28,7 +28,7 @@
 
    - Cuda运行时侧选用Torch，适合快速迭代，避免纯编译型运行时的繁杂维护，干扰Agent核心优化思路（实际上Torch CPU侧开销也基本能与纯C接近）；
 
-3. **支持且建议使用的权重缓存组件**：在内存足够的情况下通过守护进程把模型权重缓存在DRAM中，并利用CUDA IPC技术直接从内存中加载并完成守护进程与主进程间的张量操控权转移，在面对高达几百GB的模型时，把每次权重加载从数十分钟缩短到一分钟以内，大大加速Agent迭代
+3. **支持 host 和 device 两种权重缓存**，缩短迭代时重启推理进程的权重加载时间。
 
 ## 基础功能支持考量
 
@@ -116,23 +116,39 @@ API 提供 `/health`、`/v1/models`、`/v1/completions`、`/v1/chat/completions`
 
 ### Trace replay
 
-在服务配置中添加 `trace_replay: {path: /absolute/path/trace.jsonl}`。JSONL 每行包含唯一的 `replay_id`、分词前的 `prompt` 和按生成顺序排列的 `output_ids`。
+用记录好的 token 序列做固定输出压测，保留真实的前向和 GPU 采样。轨迹格式、压测配置和投机后端接入见 [Trace Replay](docs/trace_replay.md)。
 
-```json
-{"replay_id":"r1","prompt":"Hello","output_ids":[9707,0]}
+### 权重缓存
+
+两种缓存都在同一台 Linux 主机上使用，需要真实 checkpoint 和 GPU 依赖。配置好上述 checkpoint 路径后，从仓库根目录执行。以下每组命令分别在两个终端运行。
+
+**Host weight cache** 将原始权重缓存在 RAM，服务启动时按当前并行配置切片并上传到 GPU，适合频繁调整切片和并行配置。
+
+```bash
+# 终端 1
+mkdir -p tmp
+TMPDIR="$PWD/tmp" .venv/bin/agent-infer-host-weight-cache serve \
+  --socket "$PWD/tmp/hwc.sock" --checkpoint /absolute/path/Qwen3-0.6B
+
+# 终端 2
+CUDA_VISIBLE_DEVICES=0 HOST_WEIGHT_CACHE_SOCKET="$PWD/tmp/hwc.sock" \
+  bash scripts/run.sh --config configs/runtime.yaml
 ```
 
-请求通过 `X-Trace-Replay-Id` 选择轨迹，prompt 和 `max_tokens` 要与记录匹配，设置 `ignore_eos: true` 并省略 `stop`。启用 replay 的服务要求每个请求都选择轨迹。引擎每轮计算 logits 并按请求参数运行原 GPU sampler，再用轨迹 token 更新下一轮输入和响应。
+**Device weight cache** 将各 rank 加载好的权重留在 GPU 显存，服务重启时通过 CUDA IPC 直接绑定。Device daemon 和服务使用相同的模型配置、DP/TP 和 GPU 次序。
 
-轨迹文件留在主机，请求取得槽位后由采样 rank 异步上传该条 token 序列。显存和 pinned memory 各按 `4 × max_requests × (最长轨迹 token 数 + 1)` 字节预留。可用 `trace_replay.max_bytes` 设置各自上限，默认 64 MiB。
+```bash
+# 终端 1
+mkdir -p tmp
+TMPDIR="$PWD/tmp" CUDA_VISIBLE_DEVICES=0 .venv/bin/agent-infer-device-weight-cache serve \
+  --socket "$PWD/tmp/dwc.sock" --config configs/runtime.yaml
 
-压测配置使用 `trace_path` 读取相同的 JSONL。普通服务对照组设 `replay: false`，回放组默认发送回放请求头。两组可配置相同的 `temperature`、`top_p`、`top_k`，并使用记录里的 prompt 和长度。
+# 终端 2
+CUDA_VISIBLE_DEVICES=0 DEVICE_WEIGHT_CACHE_SOCKET="$PWD/tmp/dwc.sock" \
+  bash scripts/run.sh --config configs/runtime.yaml
+```
 
-支持多位置验证的后端可在同一格式里使用 `step_offsets`，例如 `"output_ids":[7,11,42,77],"step_offsets":[1,3,4]`。Prefill 提交 `7`，两个验证轮次分别提交 `[11,42]`、`[77]`。固定宽度的单链每轮最后一个 token 是纠正或 bonus token，接受的候选数等于该段长度减一。Vanilla 会逐 token 消费这条轨迹。
-
-投机后端构造 `TraceReplay(config, last_sampled, verify_width=...)`，仍用 `commit` 提交 prefill 首 token。后端在 draft 候选齐备后，为实际执行的每轮调用一次 `pack_verify`，传入连续 GPU 输入缓冲和 `SampledStep.allocate` 创建的独立暂存缓冲。可在启动时用相同 dtype 和验证宽度调用 `pack_verify(..., warmup=True)` 预编译。这个 kernel 同时打包 target 输入和暂存回放结果。真实验证采样完成后，后端把暂存结果交给原有 GPU 状态更新、D2H 和下一次起草。暂存缓冲由该轮持有，直到消费完成。
-
-`kernels/speculative_sampling.py` 提供单链验证采样。`sample_step` 支持 greedy、target 分布独立采样，以及调用方在 GPU 上指定每轮接受候选数。`rejection_sample` 使用 FlashInfer 处理提供了实际 target 和 draft 分布的随机拒绝采样。给任一入口传入 `staged`，会实际执行采样后直接返回暂存 Tensor。
+查询状态、停止 daemon 和 TP2 示例见 [权重缓存](docs/weight_cache.md)。
 
 ### 验证
 
@@ -147,4 +163,4 @@ ctest 覆盖缓存与调度器。真实 tokenizer 进程测试需安装 C++ 可�
 TEST_TOKENIZER=/absolute/path/tokenizer.json .venv/bin/python -m pytest tests/integration/test_workers.py
 ```
 
-轻量 GPU 对照：先以 torchrun 单卡运行 `tests/correctness/vanilla_check.py`，再以两卡运行同一脚本，比较同步/异步、Transformers 参考和固定输入历史下的 TP 数值；每条序列仅生成 6 个 token。GPU 采样验证见 `tests/correctness/test_sampling.py`。RAM 权重缓存、HBM 常驻和重载见 [权重缓存](docs/weight_cache.md)。
+轻量 GPU 对照：先以 torchrun 单卡运行 `tests/correctness/vanilla_check.py`，再以两卡运行同一脚本，比较同步/异步、Transformers 参考和固定输入历史下的 TP 数值；每条序列仅生成 6 个 token。GPU 采样验证见 `tests/correctness/test_sampling.py`。
