@@ -51,21 +51,22 @@ static void cancel_inflight() {
   s.accept(pack(request("cancel", {1, 2, 3}, 5)));
   auto first = s.next(), second = s.next();
   assert(first.slots == second.slots && !second.sample_slots.empty());
+  assert(s.slot_of("cancel") == first.slots[0]);
   Envelope cancel;
   cancel.kind = "cancel"; cancel.api.uid = "cancel";
   s.accept(pack(cancel));
-  assert(s.active() == 1 && s.next().slots.empty());
+  assert(s.active() == 1 && s.slot_of("cancel") == first.slots[0] && s.next().slots.empty());
   s.finish(first, {6});
   assert(s.active() == 1 && s.drain().empty());
   s.finish(second, {7});
-  assert(s.active() == 0);
+  assert(s.active() == 0 && s.slot_of("cancel") == -1);
   auto output = s.drain();
   assert(output.size() == 1);
   auto final = unpack<Output>(output.back());
   assert(final.finish_reason == "cancelled" && final.runtime.output_ids.empty());
   s.accept(pack(request("reuse", {5, 6}, 1)));
   auto p = s.next();
-  assert(p.slots == first.slots);
+  assert(p.slots == first.slots && s.slot_of("reuse") == p.slots[0]);
   s.finish(p, {8});
   assert(s.active() == 0);
 }
@@ -82,6 +83,7 @@ static void priority_and_capacity() {
   assert(p.slots.size() == 1 && p.slots[0] == 1);
   s.finish(p, {8});
   s.accept(pack(request("large", {1, 2, 3, 4, 5, 6, 7, 8}, 1)));
+  assert(s.slot_of("large") == -1);
   auto final = unpack<Output>(s.drain().back());
   assert(final.uid == "large" && final.finish_reason == "capacity");
 }

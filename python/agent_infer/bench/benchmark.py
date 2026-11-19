@@ -10,6 +10,8 @@ from httpx_sse import aconnect_sse
 import yaml
 from tokenizers import Tokenizer
 
+from agent_infer.runtime.engine.trace_replay import TRACE_HEADER, load_trace
+
 
 def make_prompts(config):
     # 精确长度模式校验分词往返，并让前 16 token 各不相同以避免整页前缀复用。
@@ -38,7 +40,15 @@ def make_prompts(config):
 
 
 async def benchmark(config):
-    prompts = make_prompts(config)
+    if "trace_path" in config:
+        rows = load_trace(config["trace_path"])
+        replay = config.get("replay", True)
+        requests = [(prompt, len(tokens), {TRACE_HEADER: key} if replay else {})
+                    for key, (prompt, tokens) in rows.items()][:config["requests"]]
+        if len(requests) != config["requests"]:
+            raise ValueError("trace replay 记录少于 requests")
+    else:
+        requests = [(prompt, config["max_tokens"], {}) for prompt in make_prompts(config)]
     semaphore = asyncio.Semaphore(config["concurrency"])
     measurements = []
     limits = httpx.Limits(max_connections=config["concurrency"],
@@ -51,10 +61,13 @@ async def benchmark(config):
                 first = None
                 first_token, last_token = None, None
                 intervals, previous = [], None
-                payload = {"prompt": prompts[index], "max_tokens": config["max_tokens"],
-                           "temperature": 0, "ignore_eos": True, "stream": True}
+                prompt, max_tokens, headers = requests[index]
+                payload = {"prompt": prompt, "max_tokens": max_tokens,
+                           "temperature": config.get("temperature", 0),
+                           "top_p": config.get("top_p", 1), "top_k": config.get("top_k", 0),
+                           "ignore_eos": True, "stream": True}
                 async with aconnect_sse(client, "POST", config["base_url"] + "/v1/completions",
-                                        json=payload) as source:
+                                        json=payload, headers=headers) as source:
                     source.response.raise_for_status()
                     async for event in source.aiter_sse():
                         if event.data == "[DONE]":
@@ -75,7 +88,7 @@ async def benchmark(config):
                         if "usage" in chunk:
                             final = chunk
                             tokens = chunk["usage"]["completion_tokens"]
-                assert tokens == config["max_tokens"]
+                assert tokens == max_tokens
                 if "input_tokens" in config:
                     assert final["usage"]["prompt_tokens"] == config["input_tokens"]
                 measurement = {"request": index, "id": final["id"],

@@ -114,6 +114,20 @@ API 提供 `/health`、`/v1/models`、`/v1/completions`、`/v1/chat/completions`
 
 服务启动后可用 `bash scripts/bench.sh --config configs/benchmark.yaml` 进行 HTTP 压测，记录输出吞吐、TTFT、请求时延和文本 chunk 间隔。
 
+### Trace replay
+
+在服务配置中添加 `trace_replay: {path: /absolute/path/trace.jsonl}`。JSONL 每行包含唯一的 `replay_id`、分词前的 `prompt` 和按生成顺序排列的 `output_ids`。
+
+```json
+{"replay_id":"r1","prompt":"Hello","output_ids":[9707,0]}
+```
+
+请求通过 `X-Trace-Replay-Id` 选择轨迹，prompt 和 `max_tokens` 要与记录匹配，设置 `ignore_eos: true` 并省略 `stop`。启用 replay 的服务要求每个请求都选择轨迹。引擎每轮计算 logits 并按请求参数运行原 GPU sampler，再用轨迹 token 更新下一轮输入和响应。
+
+轨迹文件留在主机，请求取得槽位后由采样 rank 异步上传该条 token 序列。显存和 pinned memory 各按 `4 × max_requests × (最长轨迹 token 数 + 1)` 字节预留。可用 `trace_replay.max_bytes` 设置各自上限，默认 64 MiB。
+
+压测配置使用 `trace_path` 读取相同的 JSONL。普通服务对照组设 `replay: false`，回放组默认发送回放请求头。两组可配置相同的 `temperature`、`top_p`、`top_k`，并使用记录里的 prompt 和长度。
+
 ### 验证
 
 ```bash

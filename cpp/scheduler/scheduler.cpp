@@ -205,4 +205,8 @@ void ContinuousBatchScheduler::finish(const BatchPlan& plan, const std::vector<i
 std::vector<std::string> ContinuousBatchScheduler::drain() { auto messages = std::move(output_); output_.clear(); return messages; }
 int ContinuousBatchScheduler::active() const { return ids_.size(); }
 int ContinuousBatchScheduler::free_pages() const { return cache_.available(); }
+int ContinuousBatchScheduler::slot_of(const std::string& uid) const {
+  auto found = ids_.find(uid);
+  return found == ids_.end() ? -1 : found->second;
+}
 }

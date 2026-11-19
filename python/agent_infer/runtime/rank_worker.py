@@ -24,9 +24,10 @@ class RankWorker(ABC):
 
 
 class VanillaDPTPRankWorker(RankWorker):
-    def __init__(self, context, scheduler, engine):
+    def __init__(self, context, scheduler, engine, accept=None):
         super().__init__(context)
         self.scheduler, self.engine = scheduler, engine
+        self.accept = scheduler.accept if accept is None else accept
         self.contexts, self.pending, self.current = {}, deque(), None
 
     def execute(self, command):
@@ -37,7 +38,7 @@ class VanillaDPTPRankWorker(RankWorker):
         if command.operation == Operation.FORWARD:
             assert self.current is None
             for payload in command.inputs:
-                scheduler.accept(payload)
+                self.accept(payload)
             plan = scheduler.next()
             assert plan.id == batch, "Scheduler 与实例执行轮次不一致"
             if plan.slots:

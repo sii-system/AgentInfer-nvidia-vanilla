@@ -1,3 +1,4 @@
+from functools import partial
 import sys
 
 from agent_infer.runtime.topology import InstanceSpec
@@ -31,7 +32,7 @@ def build_instances(config, devices):
 def build_rank(config, context):
     from agent_infer._runtime import VanillaDPTPInstance, RankChannel
     from agent_infer.runtime.config import endpoints
-    from agent_infer.runtime.engine.vanilla_engine import VanillaEngine
+    from agent_infer.runtime.engine.vanilla_engine import TraceReplayEngine, VanillaEngine
     from agent_infer.runtime.rank_worker import VanillaDPTPRankWorker
 
     validate_dp_tp(config)
@@ -42,5 +43,9 @@ def build_rank(config, context):
                   if context.rank == 0 else RankChannel(ep["instance"], context.rank))
     if context.rank == 0:
         controller.pending_limit(config.get("pending_limit", 2))
-    engine = VanillaEngine(config, context.rank, context.world_size, context.groups["tp"])
-    return VanillaDPTPRankWorker(context, engine.cache_pool.scheduler(config), engine), controller
+    replay = "trace_replay" in config
+    engine_type = TraceReplayEngine if replay else VanillaEngine
+    engine = engine_type(config, context.rank, context.world_size, context.groups["tp"])
+    scheduler = engine.cache_pool.scheduler(config)
+    accept = partial(engine.replay.accept, scheduler) if replay and context.rank == 0 else None
+    return VanillaDPTPRankWorker(context, scheduler, engine, accept), controller

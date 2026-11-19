@@ -58,6 +58,7 @@ class ContinuousBatchScheduler : public BatchScheduler {
   std::vector<std::string> drain() override;
   int active() const override;
   int free_pages() const override;
+  int slot_of(const std::string& uid) const;
  protected:
   int max_batch_, token_budget_, max_sequence_;
   std::vector<int> eos_tokens_;

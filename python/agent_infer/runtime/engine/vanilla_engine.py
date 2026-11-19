@@ -113,12 +113,15 @@ class VanillaEngine(Engine):
                                sample(ctx.logits, ctx.temperature, ctx.top_p, ctx.top_k))
                 else:
                     sampled = torch.empty(len(ctx.plan.sample_slots), device="cuda", dtype=torch.int64)
-                if self.world > 1:
-                    dist.broadcast(sampled, src=0, group=self.group)
-                self.last_sampled_tokens.index_copy_(0, ctx.sample_slots, sampled)
+                self.commit_sampled(ctx, sampled)
                 ctx.cpu_sampled.copy_(sampled, non_blocking=True)
             del ctx.logits
             ctx.done.record()
+
+    def commit_sampled(self, ctx, sampled):
+        if self.world > 1:
+            dist.broadcast(sampled, src=0, group=self.group)
+        self.last_sampled_tokens.index_copy_(0, ctx.sample_slots, sampled)
 
     def wait_result(self, ctx, read=True):
         ctx.done.synchronize()
@@ -133,3 +136,24 @@ class VanillaEngine(Engine):
             del self.model
             self.weight_lease.close()
             self.weight_lease = None
+
+
+class TraceReplayEngine(VanillaEngine):
+    def __init__(self, config, rank=0, world=1, group=None):
+        from .trace_replay import TraceReplay
+
+        super().__init__(config, rank, world, group)
+        self.replay = TraceReplay(config, self.last_sampled_tokens) if rank == 0 else None
+
+    def commit_sampled(self, ctx, sampled):
+        if self.replay is None:
+            super().commit_sampled(ctx, sampled)
+        else:
+            self.replay.commit(ctx.sample_slots, sampled, self.last_sampled_tokens)
+            if self.world > 1:
+                dist.broadcast(sampled, src=0, group=self.group)
+
+    def close(self):
+        super().close()
+        if self.replay is not None:
+            self.replay.close()
