@@ -151,7 +151,11 @@ class Glm53Model:
                         weights[f"{i}.{name}"] = value
                 assert len(entry) >= 9, f"层 {i} 权重项过少"
             # 完整加载时顺带取 MTP 层，与主层共用同一个加载会话。
-            if c.get("mtp_layers", 0) > 0 and start_layer == 0 and end_layer is None:
+            # __init__ 会把 end_layer 传成 num_hidden_layers（不是 None），
+            # 因此这里按"覆盖全部主层"判定，而不是判 None。
+            covers_all = start_layer == 0 and (end_layer is None
+                                               or end_layer >= c["num_hidden_layers"])
+            if c.get("mtp_layers", 0) > 0 and covers_all:
                 weights |= Glm53Model.load_mtp_weights(loader, c, rank, world)
         return weights
 
@@ -356,7 +360,8 @@ class Glm53Model:
             layer = extra.get(i) or self.layers[i]
             h = self.check_finite(f"layer{i}.input_norm", self.norm(x, layer.input_norm))
             q_lora = self.q_lora_of(layer, h)
-            if kinds[i] == "full":
+            # MTP 层（层号 = num_hidden_layers）不在 kinds 表内，它自带 indexer。
+            if (kinds[i] if i < len(kinds) else "full") == "full":
                 self.write_index_k(layer, h, positions, index_k[full], index_scale[full],
                                    ctx.write_rows)
                 packed_k = index_k[full][ctx.pack_slots]
@@ -408,9 +413,8 @@ class Glm53Model:
 
         return flashinfer.rmsnorm(x, weight, self.config["rms_norm_eps"])
 
-    @staticmethod
-    @torch.inference_mode()
-    def mtp_forward(self, x_last, next_ids, ctx, latent, index_k, index_scale, carry):
+    def mtp_forward(self, x_last, next_ids, ctx, latent, index_k, index_scale,
+                    carry=(None, None, 0)):
         """MTP 草稿：把主模型最后一层 hidden 与下一 token 的嵌入拼接投影后，
         再过一遍与主层同构的层体，最后用共享 embedding 算 logits。"""
         assert self.mtp_layer is not None, "未加载 MTP 层"
@@ -423,6 +427,7 @@ class Glm53Model:
         h, _ = self.forward_layers(h, ctx, latent, index_k, index_scale, index, index + 1, carry)
         return self.lm_head_logits(self.norm(h[ctx.sample_rows], self.mtp_layer.shared_head_norm))
 
+    @staticmethod
     def merge_dcp(parts):
         """合并 DCP 各 rank 的部分注意力结果。
 

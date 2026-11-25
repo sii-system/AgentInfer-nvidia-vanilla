@@ -85,9 +85,10 @@ def main():
         # MTP 草稿：用刚采出位置的 hidden 与该 token 预测下一步。
         draft_ctx = make_ctx(torch.tensor([len(prompt_ids) + step], device="cuda",
                                           dtype=torch.int64), [0])
-        draft = model.mtp_forward(hidden[ctx.sample_rows], ids if step == 0 else
-                                  torch.tensor([token], device="cuda", dtype=torch.int64),
-                                  draft_ctx, latent, index_k, index_scale, (None, None, 0))
+        # 草稿的输入是刚采出的那个 token 的嵌入，与主模型本步的输入无关。
+        next_ids = torch.tensor([token], device="cuda", dtype=torch.int64)
+        draft = model.mtp_forward(hidden[ctx.sample_rows], next_ids, draft_ctx,
+                                  latent, index_k, index_scale, (None, None, 0))
         drafted.append(int(draft.argmax(-1)[0]))
     torch.cuda.synchronize()
 
