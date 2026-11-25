@@ -417,7 +417,10 @@ class Glm53Model:
         kv_indices = _torch.cat([slot_indices[t, :int(lengths[t])] for t in range(rows)]).contiguous()
         # 上面按同一 lengths 切片，numel 恒等于 total，真正要守的是前缀里没有无效槽位。
         assert kv_indices.numel() == total, "稀疏索引的有效长度与 kv_indptr 不一致"
-        assert bool((kv_indices >= 0).all()), "有效前缀里出现了无效槽位"
+        bad = (kv_indices < 0).nonzero().flatten()
+        assert bad.numel() == 0, (
+            f"有效前缀里出现无效槽位: 位置 {bad[:5].tolist()}，"
+            f"lengths 头部 {lengths[:4].tolist()}，行数 {rows}")
         qo_indptr = _torch.arange(rows + 1, dtype=_torch.int32, device=slot_indices.device)
         wrapper = self._mla_wrapper()
         wrapper.plan(qo_indptr=qo_indptr, kv_indptr=indptr, kv_indices=kv_indices,

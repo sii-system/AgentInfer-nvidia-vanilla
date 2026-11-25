@@ -121,6 +121,14 @@ def check_invariants(steps, label):
                 assert not (taken[i] & taken[j]), f"{label}: 不同请求的可见历史出现槽位重叠"
 
 
+def prefix_reuse(engine, prompt):
+    # 前缀命中要求请求本身超过一个块（block_tokens=64）：RadixTree 按整块匹配，
+    # 且 CacheManager 把 matched 对齐到 prefix_alignment(=lcm(1,64)=64)。
+    first, _ = trajectory(engine, [prompt])
+    second, _ = trajectory(engine, [prompt])
+    return first, second
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", default="configs/glm53-runtime.yaml")
@@ -166,6 +174,18 @@ def main():
     check_invariants(again, "复用轮")
     if rank == 0:
         print(f"复用轮次 {len(again)}，首批行数 {again[0]['rows'] if again else 0}")
+
+    # 前缀命中：200 token 的长 prompt 覆盖 3 个完整块，第二轮应只算未命中的尾部。
+    long_prompt = [1000 + i for i in range(200)]
+    first, second = prefix_reuse(engine, long_prompt)
+    assert all(step["logits_finite"] for step in first + second), "长 prompt 前向出现非有限 logits"
+    check_invariants(first, "首次长 prompt")
+    check_invariants(second, "命中长 prompt")
+    hit_rows = second[0]["rows"] if second else 0
+    if rank == 0:
+        print(f"长 prompt 首次行数 {first[0]['rows'] if first else 0}，"
+              f"第二轮首批行数 {hit_rows}")
+    assert hit_rows < len(long_prompt), "第二轮未命中前缀（行数等于 prompt 全长）"
 
     if rank == 0:
         print(f"槽位总量: {len(engine.latent[0])}")
