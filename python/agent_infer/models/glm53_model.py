@@ -110,7 +110,9 @@ class Glm53Model:
                 entry["w_kc"] = kv_b[:, :qk].contiguous()
                 entry["w_vc"] = kv_b[:, qk:].transpose(1, 2).contiguous()
                 del kv_b
-                if kinds[i] == "full":
+                # 层 num_hidden_layers 是 MTP 层，不在 kinds 表内；它自带 indexer，按 full 处理。
+                kind = kinds[i] if i < len(kinds) else "full"
+                if kind == "full":
                     entry.update(
                         index_wk=fp8(prefix + "self_attn.indexer.wk"),
                         # SGLang 的融合路径把 wk/weights_proj 反量化成 bf16，前向用 fp32 输出
@@ -143,6 +145,30 @@ class Glm53Model:
                     else:
                         weights[f"{i}.{name}"] = value
                 assert len(entry) >= 9, f"层 {i} 权重项过少"
+        return weights
+
+    @staticmethod
+    def load_mtp_weights(c, rank, world):
+        """加载 MTP 层：层 num_hidden_layers 是一个完整的 GLM-5.3 层，外加
+        eh_proj / enorm / hnorm / shared_head.norm 四个特有张量。
+        复用主层加载逻辑，避免两套切片规则。"""
+        from contextlib import ExitStack
+
+        index = c["num_hidden_layers"]
+        with ExitStack() as stack:
+            loader = stack.enter_context(open_checkpoint_loader(c["checkpoint_path"]))
+            inner = Glm53Model.load_weights(c, rank, world, index, index + 1)
+            prefix = f"model.layers.{index}."
+            weights = {f"mtp.{key.split('.', 1)[1]}": value
+                       for key, value in inner.items() if key.startswith(f"{index}.")}
+            # 这四个是 BF16，不走块量化，直接整块取。
+            weights["mtp.eh_proj"] = loader.cuda(prefix + "eh_proj.weight").contiguous()
+            weights["mtp.enorm"] = loader.cuda(prefix + "enorm.weight").contiguous()
+            weights["mtp.hnorm"] = loader.cuda(prefix + "hnorm.weight").contiguous()
+            weights["mtp.shared_head_norm"] = loader.cuda(
+                prefix + "shared_head.norm.weight").contiguous()
+        eh_proj = weights["mtp.eh_proj"]
+        assert tuple(eh_proj.shape) == (c["hidden_size"], 2 * c["hidden_size"]), tuple(eh_proj.shape)
         return weights
 
     @staticmethod

@@ -7,6 +7,8 @@ checkpoint_path: /mnt/shared-storage-user/syslab-share/models/ZhipuAI/GLM-5.3
 vocab_size: 154880
 hidden_size: 6144
 num_hidden_layers: 78
+# 层 78 是 MTP 层，含 eh_proj/enorm/hnorm/shared_head.norm，层体与主层同构。
+mtp_layers: 1
 num_attention_heads: 64
 tie_word_embeddings: false
 max_position_embeddings: 1048576
