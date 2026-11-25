@@ -364,11 +364,10 @@ class Glm53Model:
         if width == 0:
             return topk_slots, lengths
         # 解码阶段只取可见前缀，切片本身不连续，topk 核要求连续输入。
-        _, picked = flashinfer.top_k(masked.contiguous(), width, sorted=True)
-        picked = picked.to(torch.int32) + visible[0].unsqueeze(1)
-        # 掩码成 -inf 的尾部项仍会被选中，按每行有效长度把它们改回 -1。
-        column = torch.arange(width, device=logits.device).unsqueeze(0)
-        picked = picked.masked_fill(column >= lengths.unsqueeze(1), -1)
+        scores, picked = flashinfer.top_k(masked.contiguous(), width, sorted=True)
+        # masked 保留的是绝对列号，picked 已是绝对偏移，无需再加 ks。
+        # 被掩成 -inf 的尾部项会被选中，按分数把它们改回 -1；排序保证有效项在前。
+        picked = picked.to(torch.int32).masked_fill(torch.isinf(scores), -1)
         topk_slots[:, :width] = picked
         return topk_slots, lengths
 
