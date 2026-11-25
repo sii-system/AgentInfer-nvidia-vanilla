@@ -63,13 +63,15 @@ class Glm53Model:
 
             def fp8(name, axis=None, start=0, size=None):
                 # 权重按元素切分，块 scale 按 128 块切分：两者起点与长度都要除以 BLOCK。
-                weight = loader.read(name + ".weight", axis, start, size)
+                # 统一用 loader.cuda：磁盘加载器与 host 缓存加载器都提供该方法。
+                weight = loader.cuda(name + ".weight", axis, start, size)
                 if axis is None:
-                    scale = loader.read(name + ".weight_scale_inv")
+                    scale = loader.cuda(name + ".weight_scale_inv")
                 else:
-                    scale = loader.read(name + ".weight_scale_inv", axis, start // BLOCK, size // BLOCK)
+                    scale = loader.cuda(name + ".weight_scale_inv", axis,
+                                        start // BLOCK, size // BLOCK)
                 assert weight.dtype == FP8_DTYPE, f"{name} 不是 fp8: {weight.dtype}"
-                return weight.to("cuda").contiguous(), scale.to("cuda").contiguous()
+                return weight.contiguous(), scale.contiguous()
 
             weights = {
                 "embedding": loader.cuda("model.embed_tokens.weight", 0, rank * local_vocab, local_vocab),
@@ -141,16 +143,15 @@ class Glm53Model:
         fused, fused_scale = [], []
         for e in range(experts):
             base = f"{prefix}{e}."
-            gate = loader.read(base + "gate_proj.weight", 0, rank * moe_width, moe_width)
-            up = loader.read(base + "up_proj.weight", 0, rank * moe_width, moe_width)
-            gate_scale = loader.read(base + "gate_proj.weight_scale_inv", 0,
+            gate = loader.cuda(base + "gate_proj.weight", 0, rank * moe_width, moe_width)
+            up = loader.cuda(base + "up_proj.weight", 0, rank * moe_width, moe_width)
+            gate_scale = loader.cuda(base + "gate_proj.weight_scale_inv", 0,
                                      rank * moe_width // BLOCK, moe_width // BLOCK)
-            up_scale = loader.read(base + "up_proj.weight_scale_inv", 0,
+            up_scale = loader.cuda(base + "up_proj.weight_scale_inv", 0,
                                    rank * moe_width // BLOCK, moe_width // BLOCK)
             fused.append(torch.cat((gate, up), dim=0))
             fused_scale.append(torch.cat((gate_scale, up_scale), dim=0))
-        return (torch.stack(fused).contiguous().to("cuda"),
-                torch.stack(fused_scale).contiguous().to("cuda"))
+        return torch.stack(fused).contiguous(), torch.stack(fused_scale).contiguous()
 
     @staticmethod
     def expert_down(loader, prefix, c, moe_width, rank):
@@ -158,10 +159,10 @@ class Glm53Model:
         down, scale = [], []
         for e in range(experts):
             base = f"{prefix}{e}."
-            down.append(loader.read(base + "down_proj.weight", 1, rank * moe_width, moe_width))
-            scale.append(loader.read(base + "down_proj.weight_scale_inv", 1,
+            down.append(loader.cuda(base + "down_proj.weight", 1, rank * moe_width, moe_width))
+            scale.append(loader.cuda(base + "down_proj.weight_scale_inv", 1,
                                      rank * moe_width // BLOCK, moe_width // BLOCK))
-        return torch.stack(down).contiguous().to("cuda"), torch.stack(scale).contiguous().to("cuda")
+        return torch.stack(down).contiguous(), torch.stack(scale).contiguous()
 
     def bind_weights(self, weights):
         self.embedding = weights["embedding"]
