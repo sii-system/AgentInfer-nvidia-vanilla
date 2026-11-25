@@ -59,7 +59,7 @@ class Glm53Model:
             loader = stack.enter_context(open_checkpoint_loader(c["checkpoint_path"]))
 
             def raw(name):
-                return loader.read(name)
+                return loader.cuda(name)
 
             def fp8(name, axis=None, start=0, size=None):
                 # 权重按元素切分，块 scale 按 128 块切分：两者起点与长度都要除以 BLOCK。
@@ -69,7 +69,7 @@ class Glm53Model:
                 else:
                     scale = loader.read(name + ".weight_scale_inv", axis, start // BLOCK, size // BLOCK)
                 assert weight.dtype == FP8_DTYPE, f"{name} 不是 fp8: {weight.dtype}"
-                return weight.contiguous(), scale.contiguous()
+                return weight.to("cuda").contiguous(), scale.to("cuda").contiguous()
 
             weights = {
                 "embedding": loader.cuda("model.embed_tokens.weight", 0, rank * local_vocab, local_vocab),
@@ -143,7 +143,8 @@ class Glm53Model:
                                    rank * moe_width // BLOCK, moe_width // BLOCK)
             fused.append(torch.cat((gate, up), dim=0))
             fused_scale.append(torch.cat((gate_scale, up_scale), dim=0))
-        return torch.stack(fused).contiguous(), torch.stack(fused_scale).contiguous()
+        return (torch.stack(fused).contiguous().to("cuda"),
+                torch.stack(fused_scale).contiguous().to("cuda"))
 
     @staticmethod
     def expert_down(loader, prefix, c, moe_width, rank):
@@ -154,7 +155,7 @@ class Glm53Model:
             down.append(loader.read(base + "down_proj.weight", 1, rank * moe_width, moe_width))
             scale.append(loader.read(base + "down_proj.weight_scale_inv", 1,
                                      rank * moe_width // BLOCK, moe_width // BLOCK))
-        return torch.stack(down).contiguous(), torch.stack(scale).contiguous()
+        return torch.stack(down).contiguous().to("cuda"), torch.stack(scale).contiguous().to("cuda")
 
     def bind_weights(self, weights):
         self.embedding = weights["embedding"]

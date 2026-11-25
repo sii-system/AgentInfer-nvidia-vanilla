@@ -1,0 +1,23 @@
+# GLM-5.3 单机 8 卡（TP8）。page_size 必须 64：deep_gemm 的 paged MQA logits 与
+# 块内 scale 布局都按 64 token 一页。
+model: configs/glm53.yaml
+tokenizer: /mnt/shared-storage-user/hongwei-dev/bm_port/glm5.2-fp8-tokenizer
+dp_size: 1
+tp_size: 8
+distributed_port: 29651
+pending_limit: 1
+decode_cuda_graph: false
+host: 127.0.0.1
+port: 8000
+tokenizer_workers: 2
+max_requests: 8
+max_batch_size: 4
+max_batch_tokens: 4096
+page_size: 64
+cache_pool: separate
+cache_group_blocks:
+  glm53: 64
+attention_workspace_mib: 256
+startup_timeout_s: 1800
+ipc_dir: tmp/ipc
+archive_dir: tmp/archive
