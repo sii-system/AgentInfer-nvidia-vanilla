@@ -1,3 +1,18 @@
+# 当前状态：未通过，不能作为 PP 的验证依据。
+#
+# 现象：两实例同时在线时 stage1 首 token 得到 715，而顺序执行的落盘版用同一份
+# 边界数据得到 12089（与 TP8 参考一致）。已逐项排除：
+#   - 边界数据内容：stage0 落盘 + 顺序 stage1 = 12089，且 socket 收到的 payload
+#     与落盘内容逐张量 torch.equal 完全相同
+#   - host 权重缓存并发加载：两实例错开 75 秒启动仍错
+#   - 缓存长度：history=5/15/16/29/64 顺序执行均得 12089
+#   - JIT 缓存竞争：两实例使用独立 FLASHINFER_CACHE_DIR / TRITON_CACHE_DIR /
+#     DG_CACHE_DIR 仍错
+#   - 层区间配置：两侧打印均为 [41,78)
+#
+# 因此差异只存在于"两实例同时在线"这一条件本身，尚未定位到具体机制。
+# PP 的正确性目前由 glm53_pp_check.py（顺序落盘）保证。
+
 import argparse
 import io
 import pathlib
