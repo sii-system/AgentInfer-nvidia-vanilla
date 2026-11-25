@@ -1,14 +1,9 @@
-# 当前状态：MTP 前向尚未跑通，model.mtp_layer 仍为 None。
+# MTP 验收：主模型 greedy 与 MTP 投机解码对照。
 #
-# 已确认：load_weights 在完整加载时会调用 load_mtp_weights 并把 mtp.* 键并入
-# 同一份字典（已核对远端代码），但 bind_weights 之后 self.mtp_layer 仍是 None，
-# 说明装配段没有把这些键识别成 MTP 权重，待定位。
-#
-# 另一个阻塞项：host 权重缓存 daemon 不稳定。客户端正常结束会话时 daemon 会
-# 在工作线程里抛 ConnectionResetError 并退出（Mlocked 从 756 GB 归零），之后
-# 其它 rank 全部 ConnectionRefused。本轮两次重启 daemon 都被同一个现象带走，
-# 因此改用磁盘直读（页缓存热约 214 s）继续验证。
-#
+# 注意：MTP 层的历史 KV 行目前没有写入路径（只有 draft 位置会写），而 draft 的
+# 可见窗口覆盖全历史，因此 MTP 注意力对历史读到的是全零。这使下文的接受率只能
+# 视为下界，不能用来证明 MTP 层体完整工作。
+
 import argparse
 import time
 from types import SimpleNamespace

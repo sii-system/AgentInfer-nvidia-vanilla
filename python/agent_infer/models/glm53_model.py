@@ -52,7 +52,8 @@ class Glm53Model:
         return tuple(kinds)
 
     @staticmethod
-    def load_weights(c, rank, world, start_layer=0, end_layer=None, loader=None):
+    def load_weights(c, rank, world, start_layer=0, end_layer=None, loader=None,
+                     skip_shared=False):
         hidden = c["hidden_size"]
         heads = c["num_attention_heads"] // world
         qk = c["qk_nope_head_dim"]
@@ -88,11 +89,16 @@ class Glm53Model:
                 assert weight.dtype == FP8_DTYPE, f"{name} 不是 fp8: {weight.dtype}"
                 return weight.contiguous(), scale.contiguous()
 
-            weights = {
-                "embedding": loader.cuda("model.embed_tokens.weight", 0, rank * local_vocab, local_vocab),
-                "final_norm": loader.cuda("model.norm.weight"),
-                "lm_head": loader.cuda("lm_head.weight", 0, rank * local_vocab, local_vocab),
-            }
+            # embedding/lm_head 各约 227 MiB/rank（TP8），MTP 子加载用不到这两份，
+            # 跳过可省掉约 3.5 GiB 峰值搬运；final_norm 很小，一并跳过。
+            weights = {}
+            if not skip_shared:
+                weights = {
+                    "embedding": loader.cuda("model.embed_tokens.weight", 0,
+                                             rank * local_vocab, local_vocab),
+                    "final_norm": loader.cuda("model.norm.weight"),
+                    "lm_head": loader.cuda("lm_head.weight", 0, rank * local_vocab, local_vocab),
+                }
             stop = c["num_hidden_layers"] if end_layer is None else end_layer
             for i in range(start_layer, stop):
                 prefix = f"model.layers.{i}."
@@ -168,7 +174,8 @@ class Glm53Model:
         复用调用方已打开的 loader，避免每个 rank 开两个加载会话。"""
         index = c["num_hidden_layers"]
         prefix = f"model.layers.{index}."
-        inner = Glm53Model.load_weights(c, rank, world, index, index + 1, loader=loader)
+        inner = Glm53Model.load_weights(c, rank, world, index, index + 1, loader=loader,
+                                        skip_shared=True)
         weights = {f"mtp.{key.split('.', 1)[1]}": value
                    for key, value in inner.items() if key.startswith(f"{index}.")}
         assert weights, "MTP 层权重为空"
@@ -179,7 +186,13 @@ class Glm53Model:
         weights["mtp.shared_head_norm"] = loader.cuda(
             prefix + "shared_head.norm.weight").contiguous()
         eh_proj = weights["mtp.eh_proj"]
-        assert tuple(eh_proj.shape) == (c["hidden_size"], 2 * c["hidden_size"]), tuple(eh_proj.shape)
+        assert tuple(eh_proj.shape) == (c["hidden_size"], 2 * c["hidden_size"]), (
+            f"eh_proj 形状异常: {tuple(eh_proj.shape)}")
+        # MTP 的投影是整块 bf16（非块量化），dtype 不对要到前向才炸。
+        assert eh_proj.dtype == torch.bfloat16, f"eh_proj 应为 bf16，实际 {eh_proj.dtype}"
+        for name in ("enorm", "hnorm", "shared_head_norm"):
+            norm = weights[f"mtp.{name}"]
+            assert tuple(norm.shape) == (c["hidden_size"],), f"{name} 形状异常: {tuple(norm.shape)}"
         return weights
 
     @staticmethod
@@ -246,7 +259,10 @@ class Glm53Model:
                 setattr(self.mtp_layer, name, value)
         if self.mtp_layer is not None:
             for base, parts in mtp_pairs.items():
+                assert set(parts) == {"w", "s"}, f"MTP 权重 {base} 缺少块 scale 配对"
                 setattr(self.mtp_layer, base, (parts["w"], parts["s"]))
+            # 配置声明了 MTP 却没装配出来时立刻失败，而不是等到前向。
+            assert self.mtp_layer is not None, "mtp_layers>0 但未装配出 MTP 层"
             self.extra_layers[self.config["num_hidden_layers"]] = self.mtp_layer
 
     @staticmethod
