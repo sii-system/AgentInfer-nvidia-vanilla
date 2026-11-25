@@ -112,6 +112,9 @@ def main():
                     hidden = hidden[[1]]
             else:
                 produced.append(verified)
+                # 未命中时只有 row0 是有效 token，hidden 要压回单行，
+                # 否则下一轮 MTP 的 cat 会因行数不一致而崩。
+                hidden = hidden[:1]
         produced = produced[:args.tokens]
         torch.cuda.synchronize()
 

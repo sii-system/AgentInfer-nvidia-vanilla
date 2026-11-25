@@ -19,7 +19,7 @@ def page_size_of(config):
 
 class Glm53Model:
     # GLM-5.3：MLA + DSA 稀疏注意力 + 256 选 8 MoE + 共享专家 + FP8 块量化。
-    weight_layout_version = 1
+    weight_layout_version = 2  # 2: 扁平字典新增 mtp.* 键
 
     def __init__(self, config, rank=0, world=1, group=None, weights=None,
                  start_layer=0, end_layer=None):
@@ -426,6 +426,11 @@ class Glm53Model:
         # eh_proj 是 BF16（非块量化），直接矩阵乘。
         h = torch.mm(joined, self.mtp_layer.eh_proj.t(), out_dtype=torch.bfloat16)
         index = self.config["num_hidden_layers"]
+        # MTP 层是主层之后的第 full_count 个 full 层；传 0 会让它读写主层 0
+        # 的 index-K（覆盖第 0 层已写入的行），因此这里显式给出序号。
+        if carry[2] is None or carry[2] == 0:
+            kinds = self.layer_kinds(self.config)
+            carry = (None, None, sum(1 for kind in kinds if kind == "full"))
         h, _ = self.forward_layers(h, ctx, latent, index_k, index_scale, index, index + 1, carry)
         return self.lm_head_logits(self.norm(h[ctx.sample_rows], self.mtp_layer.shared_head_norm))
 
@@ -442,8 +447,11 @@ class Glm53Model:
             return parts[0][0]
         lses = torch.stack([lse.float() for _, lse in parts], dim=0)
         global_lse = torch.logsumexp(lses, dim=0)
-        merged = sum(out.float() * torch.exp(lse.float() - global_lse).unsqueeze(-1)
-                     for out, lse in parts)
+        # 与 SGLang 的 cp_lse_ag_out_rs 一致：某行全部 part 都是 -inf 时
+        # exp(-inf - -inf) = nan，必须清洗，否则 nan 会进入残差流。
+        scale = torch.nan_to_num(torch.exp(lses - global_lse), nan=0.0, posinf=0.0, neginf=0.0)
+        merged = sum(torch.nan_to_num(out.float()) * weight.unsqueeze(-1)
+                     for (out, _), weight in zip(parts, scale))
         return merged.to(parts[0][0].dtype)
 
     def rope(self, q, k, positions):
