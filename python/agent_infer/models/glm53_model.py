@@ -1,6 +1,8 @@
 from contextlib import ExitStack
 from types import SimpleNamespace
 
+import os
+
 import torch
 
 from agent_infer.kernels.fp8_blockwise import BLOCK, dequant
@@ -591,17 +593,22 @@ class Glm53Model:
 
         rows, k = slot_indices.shape
         lengths = slot_lens.to(_torch.int32)
-        total = int(lengths.sum().item())
         indptr = _torch.cat((_torch.zeros(1, dtype=_torch.int32, device=slot_indices.device),
                              _torch.cumsum(lengths, 0))).to(_torch.int32)
-        # 按每行的有效前缀拼接：行间不能夹带 -1 填充，否则 indptr 会错位。
-        kv_indices = _torch.cat([slot_indices[t, :int(lengths[t])] for t in range(rows)]).contiguous()
-        # 上面按同一 lengths 切片，numel 恒等于 total，真正要守的是前缀里没有无效槽位。
-        assert kv_indices.numel() == total, "稀疏索引的有效长度与 kv_indptr 不一致"
-        bad = (kv_indices < 0).nonzero().flatten()
-        assert bad.numel() == 0, (
-            f"有效前缀里出现无效槽位: 位置 {bad[:5].tolist()}，"
-            f"lengths 头部 {lengths[:4].tolist()}，行数 {rows}")
+        if rows <= 8:
+            # 解码时行数极少：直接切片比构建布尔掩码更省，代价是每行一次同步。
+            kv_indices = _torch.cat(
+                [slot_indices[t, :int(lengths[t])] for t in range(rows)]).contiguous()
+        else:
+            # prefill 行数多：用布尔掩码一次性取出每行的有效前缀。二维掩码索引
+            # 按行优先展开，恰好等于"逐行切片再拼接"，但不再逐行同步。
+            mask = (_torch.arange(k, device=slot_indices.device).unsqueeze(0)
+                    < lengths.unsqueeze(1))
+            kv_indices = slot_indices[mask].contiguous()
+        # 有效性校验会强制同步，逐层都做太贵；不变式由 topk_slots 结构保证，
+        # 需要排查时打开 GLM53_TRACE 再检查。
+        if os.environ.get("GLM53_TRACE"):
+            assert bool((kv_indices >= 0).all()), "有效前缀里出现无效槽位"
         qo_indptr = _torch.arange(rows + 1, dtype=_torch.int32, device=slot_indices.device)
         wrapper = self._mla_wrapper()
         wrapper.plan(qo_indptr=qo_indptr, kv_indptr=indptr, kv_indices=kv_indices,
