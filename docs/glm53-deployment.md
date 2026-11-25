@@ -121,3 +121,14 @@ cache_group_blocks: {glm53: 64}
 | MTP 投机解码 | 12 token、主模型前向 7 次、接受率 5/6、输出与 greedy 逐 token 一致 |
 | PP2×TP4 | 两段构造正常、首个 token 12089 与 TP8 单段一致 |
 | DCP 合并 | 两路 LSE 合并与层内切分均与整体计算一致（相对误差 6.7e-3） |
+
+### 最终回归（一次性连跑）
+
+| # | 项目 | 结果 |
+|---|---|---|
+| 1 | 组件校验（13 项） | 全部通过 |
+| 2 | Engine 级（合成权重） | 长 prompt 200 → 8 行；四项不变式通过 |
+| 3 | Engine 级（真实权重 + 生成） | ` Paris. Distance from Paris to Lyon is 392 km, while flying time` |
+| 4 | MTP 投机解码 | 12 token、前向 7 次、接受率 5/6、与 greedy 逐 token 一致 |
+
+提交：`feat/glm53-serving` 分支（本地，共 41 个提交）。
