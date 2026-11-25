@@ -21,13 +21,21 @@ class Glm53Model:
     # GLM-5.3：MLA + DSA 稀疏注意力 + 256 选 8 MoE + 共享专家 + FP8 块量化。
     weight_layout_version = 1
 
-    def __init__(self, config, rank=0, world=1, group=None, weights=None):
+    def __init__(self, config, rank=0, world=1, group=None, weights=None,
+                 start_layer=0, end_layer=None):
         self.config, self.rank, self.world, self.group = config, rank, world, group
         self.heads = config["num_attention_heads"] // world
         assert config["num_attention_heads"] % world == 0
         self.local_vocab = config["vocab_size"] // world
         self.vocab_start = rank * self.local_vocab
-        self.bind_weights(self.load_weights(config, rank, world) if weights is None else weights)
+        # PP 下每个 stage 只构建并持有自己的层区间，缓存仍按全局层号声明。
+        layers = config["num_hidden_layers"]
+        self.start_layer = start_layer
+        self.end_layer = layers if end_layer is None else end_layer
+        assert 0 <= self.start_layer < self.end_layer <= layers, "层区间无效"
+        if weights is None:
+            weights = self.load_weights(config, rank, world, self.start_layer, self.end_layer)
+        self.bind_weights(weights)
 
     @staticmethod
     def layer_kinds(config):
@@ -40,7 +48,7 @@ class Glm53Model:
         return tuple(kinds)
 
     @staticmethod
-    def load_weights(c, rank, world):
+    def load_weights(c, rank, world, start_layer=0, end_layer=None):
         hidden = c["hidden_size"]
         heads = c["num_attention_heads"] // world
         qk = c["qk_nope_head_dim"]
@@ -78,7 +86,8 @@ class Glm53Model:
                 "final_norm": loader.cuda("model.norm.weight"),
                 "lm_head": loader.cuda("lm_head.weight", 0, rank * local_vocab, local_vocab),
             }
-            for i in range(c["num_hidden_layers"]):
+            stop = c["num_hidden_layers"] if end_layer is None else end_layer
+            for i in range(start_layer, stop):
                 prefix = f"model.layers.{i}."
                 entry = {
                     "input_norm": raw(prefix + "input_layernorm.weight"),
