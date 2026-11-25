@@ -24,6 +24,8 @@ def reduced(config, layers):
     result = dict(config)
     result["num_hidden_layers"] = layers
     result["indexer_types"] = config["indexer_types"][:layers]
+    # 缩配只用合成权重，不加载真实 checkpoint 的 MTP 层。
+    result["mtp_layers"] = 0
     return result
 
 
@@ -115,8 +117,10 @@ def check_cache_groups(config, world):
     latent = [t for t in spec.tensors if t.name.endswith(".latent")]
     index_k = [t for t in spec.tensors if t.name.endswith(".index_k")]
     index_scale = [t for t in spec.tensors if t.name.endswith(".index_scale")]
-    assert len(latent) == config["num_hidden_layers"] == 78
-    assert len(index_k) == len(index_scale) == full == 21
+    # MTP 层自带独立 indexer，会在主层之外多占一份 latent 与 index-K/scale。
+    mtp = 1 if config.get("mtp_layers", 0) > 0 else 0
+    assert len(latent) == config["num_hidden_layers"] + mtp == 78 + mtp
+    assert len(index_k) == len(index_scale) == full + mtp == 21 + mtp
     for tensor in latent:
         assert tensor.shape == (page, config["kv_lora_rank"] + config["qk_rope_head_dim"])
         assert tensor.dtype == torch.bfloat16
@@ -126,7 +130,8 @@ def check_cache_groups(config, world):
     for tensor in index_scale:
         assert tensor.shape == (page,) and tensor.dtype == torch.float32
     assert spec.policy == "full" and spec.block_tokens == page == 64
-    assert spec.block_bytes == 78 * 64 * 576 * 2 + 21 * 64 * 128 + 21 * 64 * 4
+    assert spec.block_bytes == ((78 + mtp) * 64 * 576 * 2 + (21 + mtp) * 64 * 128
+                                + (21 + mtp) * 64 * 4)
 
 
 def block_quant_weight(weight):
