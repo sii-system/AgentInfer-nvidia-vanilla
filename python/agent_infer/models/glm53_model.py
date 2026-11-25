@@ -164,7 +164,10 @@ class Glm53Model:
             # PP 下只有尾段需要 MTP（它持有 lm_head/final_norm），因此只要求该段
             # 覆盖到最后一层。是否能递归加载由显式参数控制：MTP 子调用自己会传
             # include_mtp=False，否则尾段条件对子调用同样成立而无限递归。
-            covers_tail = end_layer is None or end_layer >= c["num_hidden_layers"]
+            # 结构性守卫：子调用从 num_hidden_layers 起，不能再次满足尾段条件，
+            # 这样即使将来漏传 include_mtp 也不会递归。
+            covers_tail = ((end_layer is None or end_layer >= c["num_hidden_layers"])
+                           and start_layer < c["num_hidden_layers"])
             if include_mtp and c.get("mtp_layers", 0) > 0 and covers_tail:
                 weights |= Glm53Model.load_mtp_weights(loader, c, rank, world)
         return weights
@@ -265,10 +268,13 @@ class Glm53Model:
             for base, parts in mtp_pairs.items():
                 assert set(parts) == {"w", "s"}, f"MTP 权重 {base} 缺少块 scale 配对"
                 setattr(self.mtp_layer, base, (parts["w"], parts["s"]))
-        # 配置声明了 MTP 却没装配出来时立刻失败，而不是等到前向。
-        if self.config.get("mtp_layers", 0) > 0 and self.mtp_layer is None:
-            raise AssertionError("mtp_layers>0 但未装配出 MTP 层")
+            # 登记行必须无条件执行：此前它被写进了 raise 分支之后，成了死代码。
             self.extra_layers[self.config["num_hidden_layers"]] = self.mtp_layer
+        # 只有持有尾段的段才该有 MTP；PP 的头段/中间段本就不加载，不能误伤。
+        layers = self.config["num_hidden_layers"]
+        owns_tail = (getattr(self, "end_layer", None) or layers) >= layers
+        if owns_tail and self.config.get("mtp_layers", 0) > 0 and self.mtp_layer is None:
+            raise AssertionError("持有尾段但未装配出 MTP 层")
 
     @staticmethod
     def cache_groups(config, world):
@@ -476,13 +482,17 @@ class Glm53Model:
         global_lse = torch.logsumexp(lses, dim=0)
         # 与 SGLang 的 cp_lse_ag_out_rs 一致：某行全部 part 都是 -inf 时
         # exp(-inf - -inf) = nan，必须清洗，否则 nan 会进入残差流。
-        # +inf 或 NaN 的 LSE 表示某个 part 算坏了，此时任何合并都无意义；
-        # 直接失败而不是把整行静默清成 0（后者会被误当成"该行没有可见 token"）。
-        assert not bool(torch.isnan(global_lse).any()), "DCP part 返回了 NaN 的 LSE"
-        assert not bool(torch.isposinf(global_lse).any()), "DCP part 返回了 +inf 的 LSE"
+        # +inf 或 NaN 的 LSE 表示某个 part 算坏了，此时任何合并都无意义；整行全
+        # -inf 是合法的"无可见 token"。这两条与 out 的有限性检查都会强制同步，
+        # 与同文件其它校验一致，只在 GLM53_TRACE 下开启。
+        if os.environ.get("GLM53_TRACE"):
+            assert not bool(torch.isnan(global_lse).any()), "DCP part 返回了 NaN 的 LSE"
+            assert not bool(torch.isposinf(global_lse).any()), "DCP part 返回了 +inf 的 LSE"
+            assert all(bool(torch.isfinite(out).all()) for out, _ in parts), \
+                "DCP part 的 out 含非有限值"
         scale = torch.nan_to_num(torch.exp(lses - global_lse), nan=0.0, posinf=0.0, neginf=0.0)
         # out 里的 ±inf 显式清零；默认 nan_to_num 会把它变成 ±3.4e38 这样的巨大
-        # 有限值塞回残差流，既不清零也不报错。
+        # 有限值塞回残差流。GLM53_TRACE 下另由上面的断言直接暴露。
         merged = sum(torch.nan_to_num(out.float(), posinf=0.0, neginf=0.0)
                      * weight.unsqueeze(-1) for (out, _), weight in zip(parts, scale))
         return merged.to(parts[0][0].dtype)
