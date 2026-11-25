@@ -18,6 +18,10 @@ struct ApiRequest {
   MSGPACK_DEFINE_MAP(uid, prompt, max_tokens, temperature, top_p, top_k, priority,
                      ignore_eos, profile, created_at, stop);
 };
+struct ReplayInput {
+  std::vector<int> output_ids, step_offsets;
+  MSGPACK_DEFINE_MAP(output_ids, step_offsets);
+};
 struct Envelope {
   // 请求及 cancel/stop/close/complete 共用信封，UID 贯穿前端与调度生命周期。
   std::string kind = "submit";
@@ -25,7 +29,8 @@ struct Envelope {
   std::vector<int> tokens;
   double tokenized_at = 0, routed_at = 0;
   int instance = -1;
-  MSGPACK_DEFINE_MAP(kind, api, tokens, tokenized_at, routed_at, instance);
+  ReplayInput replay;
+  MSGPACK_DEFINE_MAP(kind, api, tokens, tokenized_at, routed_at, instance, replay);
 };
 struct CacheGroupRecord {
   int group_id = 0, first_block = 0;

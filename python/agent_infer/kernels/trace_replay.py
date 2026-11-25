@@ -10,9 +10,12 @@ def _commit_trace(Rows, Slots, Sampled, LastSampled, count,
     row = Rows + slot * STRIDE
     # 行首保存游标，header 之后是固定 token 序列。
     cursor = tl.load(row, i < count, 0)
-    token = tl.load(row + HEADER + cursor, i < count, 0)
-    tl.store(row, cursor + 1, i < count)
-    tl.store(Sampled + i, token, i < count)
+    traced = (i < count) & (cursor >= 0)
+    token = tl.load(row + HEADER + cursor, traced, 0)
+    ordinary = tl.load(Sampled + i, (i < count) & ~traced, 0)
+    token = tl.where(traced, token, ordinary)
+    tl.store(row, cursor + 1, traced)
+    tl.store(Sampled + i, token, traced)
     tl.store(LastSampled + slot, token, i < count)
 
 

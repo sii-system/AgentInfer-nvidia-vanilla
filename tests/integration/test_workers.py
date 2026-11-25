@@ -34,10 +34,12 @@ def test_cpp_tokenizer_matches_huggingface(prompt, tokenizer_path):
                                 in_ep, out_ep])
     try:
         uid = uuid.uuid4().hex
-        input.send(msgpack.packb({"kind": "submit", "api": {"uid": uid, "prompt": prompt}}))
+        replay = {"output_ids": [7, 11, 42], "step_offsets": [1, 3]}
+        input.send(msgpack.packb({"kind": "submit", "api": {"uid": uid, "prompt": prompt}, "replay": replay}))
         result = msgpack.unpackb(output.recv(), raw=False)
         assert result["api"]["uid"] == uid
         assert result["tokens"] == Tokenizer.from_file(tokenizer_path).encode(prompt).ids
+        assert result["replay"] == replay
         assert result["tokenized_at"] > 0
     finally:
         process.terminate()

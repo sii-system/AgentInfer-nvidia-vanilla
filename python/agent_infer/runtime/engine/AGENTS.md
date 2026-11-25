@@ -4,7 +4,7 @@
 
 [vanilla_engine.py](vanilla_engine.py) 提供 VanillaEngine：单 CUDA 流提交、pinned metadata、forward/sample 分离与逐轮事件等待；默认使用 VanillaModel，模型计算与缓存绑定可派生替换。
 
-[trace_replay.py](trace_replay.py) 负责轨迹读取与请求槽上传。TraceReplayEngine 保留原采样，再以 GPU 轨迹 token 提交结果。
+[trace_replay.py](trace_replay.py) 负责请求中轨迹的入槽上传。TraceReplayEngine 保留原采样，再以 GPU 轨迹 token 提交结果。
 
 [decode_graph.py](decode_graph.py) 为每个实际 decode batch size 捕获固定输入与页表的模型前向，默认开启；metadata/planning、sample 和 D2H 在图外，prefill 与混合批次使用 eager。关闭通信组前先释放图。
 

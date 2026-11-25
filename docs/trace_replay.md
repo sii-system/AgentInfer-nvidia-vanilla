@@ -1,27 +1,33 @@
 # Trace Replay
 
-## 普通回放
+## 服务端
 
-在服务配置中添加 `trace_replay: {path: /absolute/path/trace.jsonl}`。JSONL 每行包含唯一的 `replay_id`、分词前的 `prompt` 和按生成顺序排列的 `output_ids`。
+启动时加 `--enable-trace-replay`，或在服务配置里添加 `trace_replay: {}`。两个 HTTP 路由都接受可选的 `replay` 字段，普通请求省略即可。
 
-```json
-{"replay_id":"r1","prompt":"Hello","output_ids":[9707,0]}
+```bash
+bash scripts/run.sh --config configs/runtime.yaml --enable-trace-replay
 ```
 
-请求通过 `X-Trace-Replay-Id` 选择轨迹，prompt 和 `max_tokens` 要与记录匹配，设置 `ignore_eos: true` 并省略 `stop`。启用 replay 的服务要求每个请求都选择轨迹。引擎每轮计算 logits 并按请求参数运行原 GPU sampler，再用轨迹 token 更新下一轮输入和响应。
+`POST /v1/chat/completions` 请求体示例
 
-轨迹文件留在主机，请求取得槽位后由采样 rank 异步上传该条 token 序列。普通回放的显存和 pinned memory 各按 `4 × max_requests × (最长轨迹 token 数 + 1)` 字节预留。两种回放都可用 `trace_replay.max_bytes` 设置各自上限，默认 64 MiB。
+```json
+{"messages":[{"role":"user","content":"你好"}],"max_tokens":4,"ignore_eos":true,"replay":{"output_ids":[7,11,42,77],"step_offsets":[1,3,4]}}
+```
 
-## 压测
+`POST /v1/completions` 用 `prompt` 替代 `messages`，其余字段相同。`max_tokens` 要等于 `output_ids` 的长度，设置 `ignore_eos: true` 并省略 `stop`。当前 Vanilla 按 token 逐个回放，可选的 `step_offsets` 按投机格式校验。
 
-压测配置使用 `trace_path` 读取相同的 JSONL。普通服务对照组设 `replay: false`，回放组默认发送回放请求头。两组可配置相同的 `temperature`、`top_p`、`top_k`，并使用记录里的 prompt 和长度。
+服务每轮计算 logits 并运行原 GPU sampler，随后用轨迹 token 更新下一轮输入和响应。每条轨迹在入槽时异步上传一次。`trace_replay.max_output_tokens` 限制单条轨迹长度，默认 4096。`trace_replay.max_bytes` 分别限制显存和 pinned memory 的预留，默认各 64 MiB。
+
+## 压测客户端
+
+压测配置使用 `trace_path` 读取客户端本地的 JSONL，每行包含 `prompt`、`output_ids` 和可选的 `step_offsets`。客户端把轨迹装进请求体的 `replay` 字段。普通采样对照组设 `replay: false`，按相同的 prompt 和长度发送普通请求。两组可配置相同的 `temperature`、`top_p`、`top_k`。
 
 ## 投机后端接入
 
 支持多位置验证的后端可在同一格式里使用 `step_offsets`。
 
 ```json
-{"replay_id":"r2","prompt":"Hello","output_ids":[7,11,42,77],"step_offsets":[1,3,4]}
+{"prompt":"Hello","output_ids":[7,11,42,77],"step_offsets":[1,3,4]}
 ```
 
 Prefill 提交 `7`，两个验证轮次分别提交 `[11,42]`、`[77]`。固定宽度的单链每轮最后一个 token 是纠正或 bonus token，接受的候选数等于该段长度减一。Vanilla 会逐 token 消费这条轨迹。

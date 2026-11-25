@@ -1,41 +1,20 @@
 from itertools import pairwise
-import json
-from pathlib import Path
-from typing import NamedTuple
 
 
-UID_PREFIX = "cmpl-trace-"
-TRACE_HEADER = "X-Trace-Replay-Id"
+def valid_step_offsets(offsets, length):
+    return (isinstance(offsets, list) and bool(offsets) and
+            all(type(offset) is int for offset in offsets) and
+            offsets[0] == 1 and offsets[-1] == length and
+            all(begin < end for begin, end in pairwise(offsets)))
 
 
-class TraceRecord(NamedTuple):
-    prompt: str
-    output_ids: list[int]
-    step_offsets: list[int] | None
-
-
-def load_trace(path, vocab_size=2**31):
-    rows = {}
-    with Path(path).open(encoding="utf-8") as source:
-        for line, raw in enumerate(source, 1):
-            row = json.loads(raw)
-            key, prompt, tokens = row["replay_id"], row["prompt"], row["output_ids"]
-            if (not isinstance(key, str) or not key or key in rows or
-                    not isinstance(prompt, str) or not prompt or
-                    not isinstance(tokens, list) or not tokens or
-                    any(type(token) is not int or not 0 <= token < vocab_size for token in tokens)):
-                raise ValueError(f"{path}:{line}: trace replay 记录无效")
-            offsets = row.get("step_offsets")
-            if "step_offsets" in row and (
-                    not isinstance(offsets, list) or not offsets or
-                    any(type(offset) is not int for offset in offsets) or
-                    offsets[0] != 1 or offsets[-1] != len(tokens) or
-                    any(begin >= end for begin, end in pairwise(offsets))):
-                raise ValueError(f"{path}:{line}: step_offsets 必须从首 token 后严格递增到输出末尾")
-            rows[key] = TraceRecord(prompt, tokens, offsets)
-    if not rows:
-        raise ValueError(f"{path}: trace replay 文件为空")
-    return rows
+def replay_limit(options):
+    if unknown := options.keys() - {"max_output_tokens", "max_bytes"}:
+        raise ValueError(f"未知 trace_replay 配置 {sorted(unknown)}")
+    limit = options.get("max_output_tokens", 4096)
+    if type(limit) is not int or not 0 < limit < 2**31 - 1:
+        raise ValueError("trace_replay.max_output_tokens 必须为正整数")
+    return limit
 
 
 class TraceReplay:
@@ -48,19 +27,9 @@ class TraceReplay:
             raise ValueError("verify_width 必须为正数")
         self.verify_width = verify_width
         options = config["trace_replay"]
-        rows = load_trace(options["path"], config["model_config"]["vocab_size"])
         self.header = 1 if verify_width == 1 else 2
-        self.outputs = []
-        for key, row in rows.items():
-            tokens, offsets = row.output_ids, row.step_offsets
-            if verify_width == 1:
-                packed = [0, *tokens]
-            else:
-                if offsets is None or any(end - begin > verify_width for begin, end in pairwise(offsets)):
-                    raise ValueError(f"{key}: 投机轨迹必须提供 step_offsets，且每轮提交长度不得超过 verify_width")
-                packed = [0, self.header + len(tokens), *tokens, *offsets]
-            self.outputs.append(torch.tensor(packed, dtype=torch.int32))
-        stride = max(row.numel() for row in self.outputs)
+        self.limit = replay_limit(options)
+        stride = self.header * (1 + self.limit)
         shape = (config["max_requests"], stride)
         size = shape[0] * stride * 4
         if size > options.get("max_bytes", 64 * 1024**2):
@@ -70,12 +39,22 @@ class TraceReplay:
         self.stream = torch.cuda.Stream()
         self.stream.wait_stream(torch.cuda.current_stream())
         self.uploads = [None] * shape[0]
+        self.replay_slots = [False] * shape[0]
         self.pending = None
         self.commit_trace = commit_trace
         self.pack_verify_inputs = pack_verify_inputs
         with torch.cuda.stream(self.stream):
+            self.rows[:, 0].fill_(-1)
             warm_trace(self.rows, last_sampled, header=self.header)
         self.stream.synchronize()
+
+    def pack_row(self, tokens, offsets):
+        if self.verify_width == 1:
+            return [0, *tokens]
+        if (not valid_step_offsets(offsets, len(tokens)) or
+                any(end - begin > self.verify_width for begin, end in pairwise(offsets))):
+            raise ValueError("投机轨迹须提供 step_offsets，且每轮提交长度不得超过 verify_width")
+        return [0, self.header + len(tokens), *tokens, *offsets]
 
     def accept(self, scheduler, payload):
         import msgpack
@@ -88,13 +67,23 @@ class TraceReplay:
         slot = scheduler.slot_of(uid)
         if slot < 0:
             return
-        index = int(uid.removeprefix(UID_PREFIX).split("-", 1)[0])
-        self.upload(slot, index)
+        replay = message.get("replay")
+        if replay and replay["output_ids"]:
+            self.upload(slot, replay["output_ids"], replay["step_offsets"])
+        elif self.replay_slots[slot]:
+            self.upload_row(slot, [-1])
+            self.replay_slots[slot] = False
 
-    def upload(self, slot, index):
+    def upload(self, slot, tokens, offsets=None):
+        if not 0 < len(tokens) <= self.limit:
+            raise ValueError("回放轨迹长度超过槽位容量或为空")
+        self.upload_row(slot, self.pack_row(tokens, offsets))
+        self.replay_slots[slot] = True
+
+    def upload_row(self, slot, packed):
         import torch
 
-        tokens = self.outputs[index]
+        tokens = torch.as_tensor(packed, dtype=torch.int32)
         # 槽释放时可能还未采样；重用 pinned buffer 前等待该槽上一轮上传。
         if (previous := self.uploads[slot]) is not None:
             previous.synchronize()

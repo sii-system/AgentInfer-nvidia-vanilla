@@ -1,8 +1,8 @@
-import json
-
+import msgpack
 import pytest
 import torch
 
+from agent_infer._scheduler import ContinuousBatchScheduler
 from agent_infer.kernels.speculative_sampling import SampledStep, rejection_sample, sample_step
 from agent_infer.kernels.trace_replay import pack_verify_inputs
 from agent_infer.runtime.engine.trace_replay import TraceReplay
@@ -53,19 +53,13 @@ def test_rejection_sampling_emits_residual_and_bonus():
     assert result.next_tokens.tolist() == [9] * rejected + [7]
 
 
-def test_pack_verify_stages_replay_without_publishing(tmp_path):
-    rows = [
-        {"replay_id": "a", "prompt": "Hello", "output_ids": [7, 11, 42, 77], "step_offsets": [1, 3, 4]},
-        {"replay_id": "b", "prompt": "World", "output_ids": [8, 21, 22, 23, 24, 25, 26],
-         "step_offsets": [1, 5, 7]},
-    ]
-    path = tmp_path / "trace.jsonl"
-    path.write_text("\n".join(json.dumps(row) for row in rows))
-    config = {"trace_replay": {"path": path}, "model_config": {"vocab_size": 128}, "max_requests": 3}
+def test_pack_verify_stages_replay_without_publishing():
+    tokens = [7, 11, 42, 77]
+    config = {"trace_replay": {"max_output_tokens": 8}, "max_requests": 3}
     last = cuda([0, 0, 0])
     replay = TraceReplay(config, last, verify_width=4)
-    replay.upload(0, 0)
-    replay.upload(2, 1)
+    replay.upload(0, tokens, [1, 3, 4])
+    replay.upload(2, [8, 21, 22, 23, 24, 25, 26], [1, 5, 7])
     slots, draft, sampled = cuda([2, 0]), cuda([[31, 32, 33], [41, 42, 43]]), cuda([1, 2])
     replay.commit(slots, sampled, last)
     assert sampled.tolist() == [8, 7]
@@ -92,9 +86,40 @@ def test_pack_verify_stages_replay_without_publishing(tmp_path):
 
     # 普通入口仍可逐 token 消费同一条轨迹。
     plain = TraceReplay(config, last)
-    plain.upload(0, 0)
+    plain.upload(0, tokens, [1, 3, 4])
     plain.commit(slots[1:], sampled[:1], last)
     plain.commit(slots[1:], sampled[1:], last)
-    assert sampled.tolist() == rows[0]["output_ids"][:2]
+    assert sampled.tolist() == tokens[:2]
     plain.close()
+    replay.close()
+
+
+def test_replay_mixes_with_normal_and_resets_reused_slot():
+    config = {"trace_replay": {"max_output_tokens": 4}, "max_requests": 2}
+    last = cuda([0, 0])
+    replay = TraceReplay(config, last)
+    scheduler = ContinuousBatchScheduler(8, 2, 2, 2, 8, 16, 99)
+
+    def admit(uid, token, trace=None):
+        envelope = {"kind": "submit", "api": {"uid": uid, "max_tokens": 1}, "tokens": [token]}
+        if trace is not None:
+            envelope["replay"] = {"output_ids": [trace], "step_offsets": [1]}
+        replay.accept(scheduler, msgpack.packb(envelope))
+
+    admit("replay", 7, 42)
+    admit("normal", 8)
+    plan = scheduler.next()
+    sampled = cuda([9, 10])
+    replay.commit(cuda(plan.sample_slots), sampled, last)
+    assert sampled.tolist() == [42, 10]
+    scheduler.finish(plan, sampled.tolist())
+
+    # 两个槽位都复用，原 replay 槽须恢复普通提交。
+    admit("normal-2", 13)
+    admit("normal-3", 14)
+    plan = scheduler.next()
+    sampled = cuda([11, 12])
+    replay.commit(cuda(plan.sample_slots), sampled, last)
+    assert sampled.tolist() == [11, 12]
+    scheduler.finish(plan, sampled.tolist())
     replay.close()

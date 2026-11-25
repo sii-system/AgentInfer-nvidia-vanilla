@@ -20,7 +20,7 @@ import zmq.asyncio
 from agent_infer.api.schemas import CompletionRequest, ChatRequest
 from agent_infer.api.streaming import chunk, sse, usage
 from agent_infer.runtime.config import load, endpoints
-from agent_infer.runtime.engine.trace_replay import TRACE_HEADER, UID_PREFIX, load_trace
+from agent_infer.runtime.engine.trace_replay import replay_limit, valid_step_offsets
 from agent_infer.runtime.launcher import Launcher
 
 
@@ -28,11 +28,7 @@ class Runtime:
     # API 侧维护 UID、异步输出队列和归档；请求调度与 GPU 执行在子进程中完成。
     def __init__(self, config, config_path):
         self.config = config
-        self.trace_requests = None
-        if "trace_replay" in config:
-            rows = load_trace(config["trace_replay"]["path"], config["model_config"]["vocab_size"])
-            self.trace_requests = {key: (index, row.prompt, len(row.output_ids))
-                                   for index, (key, row) in enumerate(rows.items())}
+        self.replay_limit = replay_limit(config["trace_replay"]) if "trace_replay" in config else 0
         self.ep = endpoints(config)
         self.context = zmq.asyncio.Context()
         self.tokenize = self.context.socket(zmq.PUSH)
@@ -71,34 +67,39 @@ class Runtime:
             if queue is not None:
                 queue.put_nowait(message)
 
-    async def submit(self, body, prompt, replay_id=None):
+    async def submit(self, body, prompt):
         if not prompt:
             raise HTTPException(400, "prompt 不得为空")
-        if body.top_k > self.config["model_config"]["vocab_size"]:
+        vocab_size = self.config["model_config"]["vocab_size"]
+        if body.top_k > vocab_size:
             raise HTTPException(400, "top_k 超过词表大小")
         stop = [body.stop] if isinstance(body.stop, str) else body.stop or []
         if any(not entry for entry in stop):
             raise HTTPException(400, "stop 不得包含空字符串")
-        prefix = "cmpl-"
-        if self.trace_requests is not None:
-            trace = self.trace_requests.get(replay_id)
-            if trace is None:
-                raise HTTPException(400, f"需要有效的 {TRACE_HEADER}")
-            index, trace_prompt, steps = trace
-            if prompt != trace_prompt or body.max_tokens != steps or stop or not body.ignore_eos:
-                raise HTTPException(400, "trace replay 要求匹配 prompt 和轨迹长度、启用 ignore_eos 且不设置 stop")
-            prefix = f"{UID_PREFIX}{index}-"
-        elif replay_id is not None:
-            raise HTTPException(400, "服务未启用 trace replay")
-        uid = prefix + uuid.uuid4().hex
+        replay = body.replay
+        if replay is not None:
+            if not self.replay_limit:
+                raise HTTPException(400, "启动时用 --enable-trace-replay 开启回放")
+            steps = len(replay.output_ids)
+            if steps > self.replay_limit:
+                raise HTTPException(400, "replay.output_ids 超过 trace_replay.max_output_tokens")
+            if any(not 0 <= token < vocab_size for token in replay.output_ids):
+                raise HTTPException(400, "replay.output_ids 包含词表范围外的 token")
+            if replay.step_offsets is not None and not valid_step_offsets(replay.step_offsets, steps):
+                raise HTTPException(400, "step_offsets 必须从首 token 后严格递增到输出末尾")
+            if body.max_tokens != steps or stop or not body.ignore_eos:
+                raise HTTPException(400, "回放要求匹配输出长度、启用 ignore_eos 且不设置 stop")
+        uid = "cmpl-" + uuid.uuid4().hex
         api = {"uid": uid, "prompt": prompt, "max_tokens": body.max_tokens,
                "temperature": body.temperature, "top_p": body.top_p, "top_k": body.top_k,
                "priority": body.priority, "ignore_eos": body.ignore_eos, "profile": body.profile,
                "created_at": time.time(), "stop": stop}
         envelope = {"kind": "submit", "api": api, "tokens": [], "tokenized_at": 0.0,
                     "routed_at": 0.0, "instance": -1}
+        if replay is not None:
+            envelope["replay"] = {"output_ids": replay.output_ids, "step_offsets": replay.step_offsets or []}
         self.queues[uid] = asyncio.Queue()
-        self.requests[uid] = body.model_dump()
+        self.requests[uid] = body.model_dump(exclude={"replay"})
         await self.tokenize.send(msgpack.packb(envelope, use_bin_type=True))
         return uid, int(api["created_at"])
 
@@ -147,7 +148,7 @@ def create_app(config_path):
             [m.model_dump() for m in body.messages], tokenize=False, add_generation_prompt=True,
             **config.get("chat_template_kwargs", {}))
             if chat else body.prompt)
-        uid, created = await runtime.submit(body, prompt, request.headers.get(TRACE_HEADER))
+        uid, created = await runtime.submit(body, prompt)
         model = config["model_config"]["name"]
 
         async def stream():
@@ -208,12 +209,15 @@ def main():
     parser.add_argument("--tp-size", type=int)
     parser.add_argument("--dp-size", type=int)
     parser.add_argument("--port", type=int)
+    parser.add_argument("--enable-trace-replay", action="store_true")
     args = parser.parse_args()
     config = yaml.safe_load(Path(args.config).read_text())
     for key in ("model", "tp_size", "dp_size", "port"):
         value = getattr(args, key)
         if value is not None:
             config[key] = value
+    if args.enable_trace_replay:
+        config.setdefault("trace_replay", {})
     scratch = Path("tmp").resolve()
     scratch.mkdir(exist_ok=True)
     os.environ["TMPDIR"] = str(scratch)

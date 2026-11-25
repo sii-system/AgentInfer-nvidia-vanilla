@@ -48,11 +48,17 @@
 
    在CPU侧的cache元数据维护使用SGlang式radixtree并以C++实现，适应现代agentic负载需求
 
+4. 投机采样，已实现候选采样相关的内核与投机采样trace replay的支持；但是gpu端核心前向与draft起草、engine返回多token、cpu端的worker协调等仍需agent开发完成
+
+### 面向Agent自我改进的功能：
+
+1. **RAM 与显存常驻权重缓存。** Host weight cache 在 RAM 中复用原始权重，device weight cache 在 GPU 显存中复用已加载的各 rank 权重，缩短 Agent 每轮改动后重启服务的等待时间。 [权重缓存用法](docs/weight_cache.md)
+
+2. **固定轨迹回放（Trace Replay）。** 用相同的 prompt 和输出 token 序列对改动前后做 A/B 压测，保留真实的模型前向和 GPU 采样，便于比较延迟与吞吐。 [Trace Replay 用法](docs/trace_replay.md)
+
 ### 待拓展支持的功能：
 
-1. **投机解码**。投机解码本质是前向decode的一种且各投机解码的模型侧、控制与调度侧实现可能会差异非常大，因此是需要特化的，不作为通用能力。
-
-2. **pd分离所必需的nixl基础组件**。当前正在开发中。
+1. **pd分离所必需的nixl基础组件**。当前正在开发中。
 
 ## 项目介绍
 

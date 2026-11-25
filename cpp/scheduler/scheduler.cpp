@@ -58,6 +58,7 @@ void ContinuousBatchScheduler::accept(const std::string& bytes) {
   if (canceled_.erase(uid)) return;
   if (ids_.contains(uid)) throw std::invalid_argument("重复请求 UID");
   if (envelope.tokens.empty() || envelope.api.max_tokens <= 0) throw std::invalid_argument("请求长度无效");
+  envelope.replay = {};
   auto request = std::make_unique<RuntimeRequest>();
   auto& r = *request; r.base.request = std::move(envelope); r.base.admitted_at = now();
   r.input_ids = r.base.request.tokens; r.slot.priority = r.base.request.api.priority;

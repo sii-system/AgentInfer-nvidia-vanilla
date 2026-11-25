@@ -1,6 +1,12 @@
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StrictInt
+
+
+class ReplayRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    output_ids: list[StrictInt] = Field(min_length=1)
+    step_offsets: list[StrictInt] | None = None
 
 
 class SamplingRequest(BaseModel):
@@ -17,6 +23,7 @@ class SamplingRequest(BaseModel):
     ignore_eos: bool = False
     profile: bool = False
     priority: int = 0
+    replay: ReplayRequest | None = None
 
 
 class CompletionRequest(SamplingRequest):
