@@ -25,6 +25,7 @@ def main():
     parser.add_argument("--config", default="configs/glm53-runtime.yaml")
     parser.add_argument("--prompt", default="The capital of France is")
     parser.add_argument("--tokens", type=int, default=12)
+    parser.add_argument("--mode", choices=["greedy", "spec"], default="spec")
     args = parser.parse_args()
 
     dist.init_process_group("nccl")
@@ -62,48 +63,69 @@ def main():
             plan=SimpleNamespace(sample_rows=sample_rows))
 
     produced, drafted, hits = [], [], 0
+    forwards = 0
     started = time.monotonic()
-    for step in range(args.tokens):
-        if step == 0:
-            positions = torch.arange(len(prompt_ids), device="cuda", dtype=torch.int64)
-            ids = torch.tensor(prompt_ids, device="cuda", dtype=torch.int64)
-            last = [len(prompt_ids) - 1]
-        else:
-            positions = torch.tensor([len(prompt_ids) + step - 1], device="cuda",
-                                     dtype=torch.int64)
-            ids = torch.tensor([produced[-1]], device="cuda", dtype=torch.int64)
-            last = [0]
-        ctx = make_ctx(positions, last)
-        logits, hidden = model.forward(ids, ctx, latent, index_k, index_scale,
-                                       return_hidden=True)
-        token = int(logits.argmax(-1)[0])
-        produced.append(token)
-        torch.cuda.synchronize()
-        if step + 1 == args.tokens:
-            break
 
-        # MTP 草稿：用刚采出位置的 hidden 与该 token 预测下一步。
-        draft_ctx = make_ctx(torch.tensor([len(prompt_ids) + step], device="cuda",
-                                          dtype=torch.int64), [0])
-        # 草稿的输入是刚采出的那个 token 的嵌入，与主模型本步的输入无关。
-        next_ids = torch.tensor([token], device="cuda", dtype=torch.int64)
-        draft = model.mtp_forward(hidden[ctx.sample_rows], next_ids, draft_ctx,
-                                  latent, index_k, index_scale, (None, None, 0))
-        drafted.append(int(draft.argmax(-1)[0]))
+    def run_main(ids, positions, last):
+        nonlocal forwards
+        ctx = make_ctx(torch.tensor(positions, device="cuda", dtype=torch.int64),
+                       list(last))
+        forwards += 1
+        logits, hidden = model.forward(
+            torch.tensor(ids, device="cuda", dtype=torch.int64), ctx,
+            latent, index_k, index_scale, return_hidden=True)
+        # 只保留采样位置的 hidden，MTP 用它与下一个 token 的嵌入拼接。
+        return logits, hidden[torch.tensor(last, device="cuda", dtype=torch.int64)]
+
+    # 预填充
+    prompt_positions = list(range(len(prompt_ids)))
+    logits, hidden = run_main(prompt_ids, prompt_positions, [len(prompt_ids) - 1])
+    produced.append(int(logits.argmax(-1)[0]))
     torch.cuda.synchronize()
 
-    # drafted[i] 是对 produced[i+1] 的草稿。
-    for i, guess in enumerate(drafted):
-        if guess == produced[i + 1]:
-            hits += 1
+    if args.mode == "greedy":
+        while len(produced) < args.tokens:
+            logits, hidden = run_main(
+                [produced[-1]], [len(prompt_ids) + len(produced) - 1], [0])
+            produced.append(int(logits.argmax(-1)[0]))
+        torch.cuda.synchronize()
+    else:
+        while len(produced) < args.tokens:
+            p_next = len(prompt_ids) + len(produced) - 1
+            # 草稿：主模型最后一层 hidden + 刚采出 token 的嵌入。
+            draft_ctx = make_ctx(torch.tensor([p_next + 1], device="cuda", dtype=torch.int64), [0])
+            draft = int(model.mtp_forward(
+                hidden, torch.tensor([produced[-1]], device="cuda", dtype=torch.int64),
+                draft_ctx, latent, index_k, index_scale).argmax(-1)[0])
+            drafted.append(draft)
+            # 一次前向验证两行：row0 用刚采出的 token，row1 用草稿。
+            ids = [produced[-1], draft]
+            positions = [p_next, p_next + 1]
+            logits, hidden = run_main(ids, positions, [0, 1])
+            verified = int(logits.argmax(-1)[0])
+            if verified == draft:
+                hits += 1
+                produced.append(draft)
+                if len(produced) < args.tokens:
+                    produced.append(int(logits.argmax(-1)[1]))
+                    # row1 的 hidden 作为下一步草稿的输入。
+                    hidden = hidden[[1]]
+            else:
+                produced.append(verified)
+        produced = produced[:args.tokens]
+        torch.cuda.synchronize()
+
     if rank == 0:
         print("输入:", args.prompt)
         print("续写:", tokenizer.decode(produced))
         print("token:", produced)
         print("草稿:", drafted)
         total = len(drafted)
-        print(f"MTP 接受率 {hits}/{total} = {hits / max(1, total):.1%}")
-        print(f"主模型 {(time.monotonic() - started) / args.tokens * 1000:.0f} ms/token（含 MTP）")
+        elapsed = time.monotonic() - started
+        print(f"模式 {args.mode} | 主模型前向 {forwards} 次 / {args.tokens} token")
+        print(f"平均 {elapsed / args.tokens * 1000:.0f} ms/token，合计 {elapsed:.1f}s")
+        if args.mode == "spec":
+            print(f"MTP 接受率 {hits}/{len(drafted)} = {hits / max(1, len(drafted)):.1%}")
     dist.barrier()
     dist.destroy_process_group()
 
