@@ -43,21 +43,24 @@ class Glm53Engine(Engine):
         model = self.config["model_config"]
         layers = model["num_hidden_layers"]
         kinds = Glm53Model.layer_kinds(model)
-        latent_dim = model["kv_lora_rank"] + model["qk_rope_head_dim"]
-        # 槽位 = 页号 × page_size + 页内偏移，因此把每页视图压成按槽位索引的二维表。
-        self.latent = tuple(self.cache_pool.view(0, f"{i}.latent").view(-1, latent_dim)
-                            for i in range(layers))
-        self.index_k = tuple(self.cache_pool.view(0, f"{i}.index_k").view(-1, model["index_head_dim"])
+        # token_major 池下每个张量已是 [槽位数, 维度] 的连续视图，槽位即行号。
+        self.latent = tuple(self.cache_pool.view(0, f"{i}.latent") for i in range(layers))
+        self.index_k = tuple(self.cache_pool.view(0, f"{i}.index_k")
                              for i, kind in enumerate(kinds) if kind == "full")
-        self.index_scale = tuple(self.cache_pool.view(0, f"{i}.index_scale").view(-1)
+        self.index_scale = tuple(self.cache_pool.view(0, f"{i}.index_scale")
                                  for i, kind in enumerate(kinds) if kind == "full")
+
+    @staticmethod
+    def _as_list(values):
+        # C++ 侧的页表是 std::vector<int>，到 Python 已是 list；张量形式则取回主机。
+        return values.tolist() if hasattr(values, "tolist") else list(values)
 
     def slot_table(self, group, plan):
         # 把每个请求页表展开成 位置 → 物理槽位，供稀疏索引回映。
         page = page_size_of(self.config)
-        pages = group.indices.tolist()
-        indptr = group.indptr.tolist()
-        qo = plan.qo_indptr
+        pages = self._as_list(group.indices)
+        indptr = self._as_list(group.indptr)
+        qo = self._as_list(plan.qo_indptr)
         tables = []
         for r in range(len(qo) - 1):
             owned = pages[indptr[r]:indptr[r + 1]]

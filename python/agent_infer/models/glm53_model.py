@@ -340,21 +340,23 @@ class Glm53Model:
         # 窗口外是未清理的脏值，必须先掩码；有效项保持在前、越界填 -1。
         import flashinfer
 
-        topk_slots = torch.full((logits.shape[0], k), -1, dtype=torch.int32, device=logits.device)
+        rows, columns = logits.shape
+        topk_slots = torch.full((rows, k), -1, dtype=torch.int32, device=logits.device)
         lengths = (visible[1] - visible[0]).clamp(min=0, max=k)
-        masked = logits.clone()
-        positions = torch.arange(logits.shape[1], device=logits.device).unsqueeze(0)
+        # 候选列宽取最大 ke，不能用输出宽度截断，否则超出 k 的历史永远进不了候选。
+        take = int(visible[1].max().item())
+        positions = torch.arange(take, device=logits.device).unsqueeze(0)
         invalid = (positions < visible[0].unsqueeze(1)) | (positions >= visible[1].unsqueeze(1))
-        masked.masked_fill_(invalid, float("-inf"))
-        take = int(lengths.max().item())
-        if take == 0:
+        masked = logits[:, :take].clone().masked_fill_(invalid, float("-inf"))
+        width = min(k, int(lengths.max().item()))
+        if width == 0:
             return topk_slots, lengths
-        width = min(k, take)
         # 解码阶段只取可见前缀，切片本身不连续，topk 核要求连续输入。
-        _, picked = flashinfer.top_k(masked[:, :take].contiguous(), width, sorted=True)
+        _, picked = flashinfer.top_k(masked.contiguous(), width, sorted=True)
+        picked = picked.to(torch.int32) + visible[0].unsqueeze(1)
         # 掩码成 -inf 的尾部项仍会被选中，按每行有效长度把它们改回 -1。
         column = torch.arange(width, device=logits.device).unsqueeze(0)
-        picked = picked.to(torch.int32).masked_fill(column >= lengths.unsqueeze(1), -1)
+        picked = picked.masked_fill(column >= lengths.unsqueeze(1), -1)
         topk_slots[:, :width] = picked
         return topk_slots, lengths
 
@@ -402,7 +404,7 @@ class Glm53Model:
         kv_indices = _torch.cat([slot_indices[t, :int(lengths[t])] for t in range(rows)]).contiguous()
         assert kv_indices.numel() == total, "稀疏索引的有效长度与 kv_indptr 不一致"
         qo_indptr = _torch.arange(rows + 1, dtype=_torch.int32, device=slot_indices.device)
-        wrapper = self._mla_wrapper(rows)
+        wrapper = self._mla_wrapper()
         wrapper.plan(qo_indptr=qo_indptr, kv_indptr=indptr, kv_indices=kv_indices,
                      kv_len_arr=slot_lens.to(_torch.int32), num_heads=self.heads,
                      head_dim_ckv=self.config["kv_lora_rank"],
@@ -412,14 +414,13 @@ class Glm53Model:
         return wrapper.run(q_abs, q_pe, latent[:, :self.config["kv_lora_rank"]].unsqueeze(1),
                            latent[:, self.config["kv_lora_rank"]:].unsqueeze(1))
 
-    def _mla_wrapper(self, rows):
-        # MLA 的 plan 每次调用都会回读元数据，按行数复用 workspace 避免反复分配。
+    def _mla_wrapper(self):
+        # MLA 的 plan 每步重设即可，workspace 只分配一次，避免按行数无界增长。
         import flashinfer
 
-        cached = getattr(self, "_mla_wrappers", None)
-        if cached is None:
-            cached = self._mla_wrappers = {}
-        if rows not in cached:
-            workspace = torch.empty(64 * 1024 ** 2, device="cuda", dtype=torch.uint8)
-            cached[rows] = flashinfer.BatchMLAPagedAttentionWrapper(workspace)
-        return cached[rows]
+        wrapper = getattr(self, "_mla_wrapper_instance", None)
+        if wrapper is None:
+            workspace = torch.empty(128 * 1024 ** 2, device="cuda", dtype=torch.uint8)
+            wrapper = flashinfer.BatchMLAPagedAttentionWrapper(workspace)
+            self._mla_wrapper_instance = wrapper
+        return wrapper

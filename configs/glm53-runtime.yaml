@@ -14,10 +14,12 @@ max_requests: 8
 max_batch_size: 4
 max_batch_tokens: 4096
 page_size: 64
-cache_pool: separate
+# token_major：每个张量独占连续存储，DSA 才能按槽位直接取 latent 行。
+cache_pool: token_major
 cache_group_blocks:
   glm53: 64
-attention_workspace_mib: 256
+num_pages: 64
+attention_workspace_mib: 128
 startup_timeout_s: 1800
 ipc_dir: tmp/ipc
 archive_dir: tmp/archive

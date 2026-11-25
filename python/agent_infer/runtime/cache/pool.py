@@ -43,3 +43,20 @@ class SeparateGmemPool(GmemPool):
             raw = torch.empty(count * group.block_bytes, device="cuda", dtype=torch.uint8)
             self.storage.append(raw)
             self.bind(group, raw, count, group.block_bytes)
+
+
+class TokenMajorGmemPool(GmemPool):
+    # 每个张量独占一段连续存储、按 token 行优先排列，使单张量跨块也连续。
+    # DSA 的稀疏注意力需要按槽位直接取 latent 行，交错 block 布局无法满足。
+    shared = False
+
+    def allocate(self):
+        assert not self.storage
+        for group, count in zip(self.groups, self.capacities):
+            rows = count * group.block_tokens
+            for tensor in group.tensors:
+                row_bytes = tensor.nbytes // tensor.shape[0]
+                raw = torch.empty(rows * row_bytes, device="cuda", dtype=torch.uint8)
+                self.storage.append(raw)
+                self.views[group.id, tensor.name] = raw.view(tensor.dtype).view(
+                    rows, *tensor.shape[1:])
