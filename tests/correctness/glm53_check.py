@@ -80,10 +80,10 @@ def check_reduced_load(config, world):
             assert layer["moe_gate"].dtype == torch.bfloat16
             assert layer["moe_bias"].dtype == torch.float32
             gate_up, gate_up_scale = layer["moe_gate_up"]
-            assert gate_up.shape == (2 * config["n_routed_experts"],
-                                     config["moe_intermediate_size"] // world, config["hidden_size"])
-            assert gate_up_scale.shape == (2 * config["n_routed_experts"],
-                                           config["moe_intermediate_size"] // world // BLOCK,
+            assert gate_up.shape == (config["n_routed_experts"],
+                                     2 * config["moe_intermediate_size"] // world, config["hidden_size"])
+            assert gate_up_scale.shape == (config["n_routed_experts"],
+                                           2 * config["moe_intermediate_size"] // world // BLOCK,
                                            config["hidden_size"] // BLOCK)
             assert layer["shared_down"][0].shape == (config["hidden_size"],
                                                      config["moe_intermediate_size"] // world)
@@ -232,6 +232,77 @@ def check_mla(config, world):
     assert rel < 5e-2, f"MLA 与参考偏差过大: rel={rel}"
 
 
+def reduced_moe_config():
+    # 缩小维度只为让 MoE 校验跑得快，路由与专家计算的过程与真实配置一致。
+    return {
+        "hidden_size": 512, "moe_intermediate_size": 256, "n_routed_experts": 16,
+        "num_experts_per_tok": 4, "routed_scaling_factor": 2.5, "norm_topk_prob": True,
+        "scoring_func": "sigmoid", "topk_method": "noaux_tc", "n_group": 1, "topk_group": 1,
+    }
+
+
+def build_moe_layer(cfg, world, device="cuda"):
+    from agent_infer.kernels import fp8_blockwise
+
+    torch.manual_seed(23)
+    experts, hidden = cfg["n_routed_experts"], cfg["hidden_size"]
+    width, tok = cfg["moe_intermediate_size"] // world, torch.bfloat16
+
+    def quant(n, k):
+        return block_quant_weight(torch.randn(n, k, device=device, dtype=tok) * 0.05)
+
+    gate_up = [quant(2 * width, hidden) for _ in range(experts)]
+    down = [quant(hidden, width) for _ in range(experts)]
+    return SimpleNamespace(
+        moe_gate=torch.randn(experts, hidden, device=device, dtype=tok) * 0.1,
+        moe_bias=torch.randn(experts, device=device, dtype=torch.float32) * 0.05,
+        moe_gate_up=(torch.stack([q for q, _ in gate_up]), torch.stack([s for _, s in gate_up])),
+        moe_down=(torch.stack([q for q, _ in down]), torch.stack([s for _, s in down])),
+        shared_gate=quant(width, hidden),
+        shared_up=quant(width, hidden),
+        shared_down=quant(hidden, width),
+    )
+
+
+def check_moe(world):
+    # 与显式逐专家展开的参考对照，验证 noaux_tc 路由、归一化与专家 FFN。
+    from agent_infer.kernels import fp8_blockwise
+
+    cfg = reduced_moe_config()
+    model = Glm53Model.__new__(Glm53Model)
+    model.config, model.world, model.rank, model.group = cfg, world, 0, None
+    layer = build_moe_layer(cfg, world)
+    tokens, hidden, width = 6, cfg["hidden_size"], cfg["moe_intermediate_size"] // world
+    x = torch.randn(tokens, hidden, device="cuda", dtype=torch.bfloat16) * 0.1
+    got = model.moe(layer, x)
+
+    # 参考路由
+    logits = torch.mm(x, layer.moe_gate.t(), out_dtype=torch.float32)
+    scores = torch.sigmoid(logits)
+    ids = torch.topk(scores + layer.moe_bias, cfg["num_experts_per_tok"], dim=-1).indices
+    w = scores.gather(-1, ids)
+    w = w / (w.sum(-1, keepdim=True) + 1e-20)
+    w = w * cfg["routed_scaling_factor"]
+    # 参考专家 FFN：按块反量化后显式矩阵乘
+    ref = torch.zeros(tokens, hidden, device="cuda", dtype=torch.float32)
+    for t in range(tokens):
+        for slot in range(cfg["num_experts_per_tok"]):
+            e = int(ids[t, slot])
+            up_w = fp8_blockwise.dequant(*model.expert_slice(layer.moe_gate_up, e)).float()
+            down_w = fp8_blockwise.dequant(*model.expert_slice(layer.moe_down, e)).float()
+            h = up_w @ x[t].float()
+            act = torch.nn.functional.silu(h[:width]) * h[width:]
+            ref[t] += w[t, slot] * (down_w @ act)
+    sg = fp8_blockwise.dequant(*layer.shared_gate).float()
+    su = fp8_blockwise.dequant(*layer.shared_up).float()
+    sd = fp8_blockwise.dequant(*layer.shared_down).float()
+    sh = torch.nn.functional.silu(x.float() @ sg.t()) * (x.float() @ su.t())
+    ref += sh @ sd.t()
+
+    rel = ((got.float() - ref).abs().max() / ref.abs().max()).item()
+    assert rel < 5e-2, f"MoE 与参考偏差过大: rel={rel}"
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", default="configs/glm53.yaml")
@@ -252,6 +323,9 @@ def main():
     print("fp8 块量化线性层: OK")
     check_mla(config, args.world)
     print("MLA 吸收式注意力: OK")
+    # MoE 校验固定 world=1：中间维必须保持 128 的整数倍才能分组量化，TP 语义在并行校验里覆盖。
+    check_moe(1)
+    print("MoE 路由与专家 FFN: OK")
     if not args.skip_load:
         check_reduced_load(config, args.world)
         print("缩配权重加载: OK")

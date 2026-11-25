@@ -130,19 +130,20 @@ class Glm53Model:
 
     @staticmethod
     def expert_gate_up(loader, prefix, c, moe_width, rank):
-        # 专家不切分，只切中间维；gate 与 up 按输出维切同一个 128 对齐区间。
+        # 专家不切分，只切中间维；gate 与 up 在每个专家内按行融合成 [2*width, hidden]。
         experts = c["n_routed_experts"]
-        gate, up, scale_gate, scale_up = [], [], [], []
+        fused, fused_scale = [], []
         for e in range(experts):
             base = f"{prefix}{e}."
-            gate.append(loader.read(base + "gate_proj.weight", 0, rank * moe_width, moe_width))
-            up.append(loader.read(base + "up_proj.weight", 0, rank * moe_width, moe_width))
-            scale_gate.append(loader.read(base + "gate_proj.weight_scale_inv", 0,
-                                          rank * moe_width // BLOCK, moe_width // BLOCK))
-            scale_up.append(loader.read(base + "up_proj.weight_scale_inv", 0,
-                                        rank * moe_width // BLOCK, moe_width // BLOCK))
-        stacked = torch.stack(gate + up)
-        return stacked.contiguous(), torch.stack(scale_gate + scale_up).contiguous()
+            gate = loader.read(base + "gate_proj.weight", 0, rank * moe_width, moe_width)
+            up = loader.read(base + "up_proj.weight", 0, rank * moe_width, moe_width)
+            gate_scale = loader.read(base + "gate_proj.weight_scale_inv", 0,
+                                     rank * moe_width // BLOCK, moe_width // BLOCK)
+            up_scale = loader.read(base + "up_proj.weight_scale_inv", 0,
+                                   rank * moe_width // BLOCK, moe_width // BLOCK)
+            fused.append(torch.cat((gate, up), dim=0))
+            fused_scale.append(torch.cat((gate_scale, up_scale), dim=0))
+        return torch.stack(fused).contiguous(), torch.stack(fused_scale).contiguous()
 
     @staticmethod
     def expert_down(loader, prefix, c, moe_width, rank):
@@ -179,6 +180,38 @@ class Glm53Model:
                     for i, kind in enumerate(kinds) if kind == "full"]
         # latent 与 index-K 必须同组：DSA 的 top-k 槽位要直接索引 latent 行。
         return (CacheGroupSpec(0, "glm53", page, tuple(tensors)),)
+
+    def moe(self, layer, x):
+        # noaux_tc 路由：bias 只参与选择，权重取不带 bias 的 sigmoid 分。
+        from agent_infer.kernels import fp8_blockwise
+
+        c = self.config
+        logits = torch.mm(x, layer.moe_gate.t(), out_dtype=torch.float32)
+        scores = torch.sigmoid(logits)
+        choice = scores + layer.moe_bias.to(torch.float32)
+        topk_ids = torch.topk(choice, c["num_experts_per_tok"], dim=-1).indices
+        topk_w = scores.gather(-1, topk_ids)
+        if c["norm_topk_prob"]:
+            topk_w = topk_w / (topk_w.sum(-1, keepdim=True) + 1e-20)
+        topk_w = topk_w * c["routed_scaling_factor"]
+
+        width = c["moe_intermediate_size"] // self.world
+        out = torch.zeros_like(x)
+        for expert in torch.unique(topk_ids).tolist():
+            rows, slot = (topk_ids == expert).nonzero(as_tuple=True)
+            gate_up = fp8_blockwise.linear(x[rows], *self.expert_slice(layer.moe_gate_up, expert))
+            act = torch.nn.functional.silu(gate_up[:, :width]) * gate_up[:, width:]
+            down = fp8_blockwise.linear(act, *self.expert_slice(layer.moe_down, expert))
+            out.index_add_(0, rows, down * topk_w[rows, slot].unsqueeze(-1).to(down.dtype))
+        # 共享专家不参与路由，也不乘 routed_scaling_factor。
+        hidden = torch.nn.functional.silu(fp8_blockwise.linear(x, *layer.shared_gate))
+        hidden = hidden * fp8_blockwise.linear(x, *layer.shared_up)
+        return out + fp8_blockwise.linear(hidden, *layer.shared_down)
+
+    @staticmethod
+    def expert_slice(stack, expert):
+        # 栈的第 0 维是专家号，取出单个专家的 (权重, 块 scale)。
+        return stack[0][expert], stack[1][expert]
 
     def reduce(self, tensor):
         if self.world > 1:
