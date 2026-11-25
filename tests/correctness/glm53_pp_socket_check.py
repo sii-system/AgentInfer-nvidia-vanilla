@@ -1,5 +1,6 @@
 import argparse
 import io
+import pathlib
 import socket
 import time
 from types import SimpleNamespace
@@ -138,9 +139,16 @@ def main():
                                             start, end, (None, None, 0))
             if rank == 0:
                 mark = time.monotonic()
-                send_obj(link, {"hidden": x.cpu(), "slots": carry[0].cpu(),
-                                "lens": carry[1].cpu().to(torch.int32),
-                                "ordinal": torch.tensor([int(carry[2])], dtype=torch.int32).reshape(1)})
+                payload = {"hidden": x.cpu(), "slots": carry[0].cpu(),
+                           "lens": carry[1].cpu().to(torch.int32),
+                           "ordinal": torch.tensor([int(carry[2])],
+                                                   dtype=torch.int32).reshape(1)}
+                send_obj(link, payload)
+                # 首次 prefill 时同时落盘，供顺序执行的落盘版 stage1 交叉验证。
+                if step == 0:
+                    pathlib.Path("tmp/glm53/pp-boundary").mkdir(parents=True, exist_ok=True)
+                    torch.save(payload, "tmp/glm53/pp-boundary/stage0.pt")
+                    print("stage0 已落盘 prefill 边界，供交叉验证", flush=True)
                 token = torch.tensor([int(recv_obj(link)["token"])], device="cuda",
                                      dtype=torch.int64)
                 boundary_ms.append((time.monotonic() - mark) * 1000)
