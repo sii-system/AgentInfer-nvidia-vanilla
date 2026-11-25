@@ -288,8 +288,10 @@ def check_indexer(config, world):
     write_rows = torch.arange(history - tokens, history, device="cuda", dtype=torch.int64)
     visible = (torch.zeros(tokens, device="cuda", dtype=torch.int32),
                (positions + 1).to(torch.int32))
-    logits = model.indexer(layer, x_norm, q_lora_in, positions, index_k, index_scale,
-                           write_rows, visible)
+    model.write_index_k(layer, x_norm, positions, index_k, index_scale, write_rows)
+    pack_slots = torch.arange(history, device="cuda", dtype=torch.int32)
+    logits = model.score_index(layer, x_norm, q_lora_in, positions,
+                               index_k[pack_slots], index_scale[pack_slots], visible)
     assert tuple(logits.shape) == (tokens, history), tuple(logits.shape)
 
     # 参考：独立重算 k/q、RoPE、量化与加权，逐步展开打分公式。
@@ -475,7 +477,11 @@ def check_forward():
 
     def make_ctx():
         # plan.sample_rows 与真实 BatchPlan 一样是 list；ctx.sample_rows 是设备侧张量。
-        return SimpleNamespace(positions=positions, write_rows=write_rows, visible=visible,
+        # 冷缓存单请求下 pack_slots 为恒等，ks 为 0，ke 含当前 token。
+        return SimpleNamespace(positions=positions, write_rows=write_rows,
+                               pack_slots=torch.arange(history, device="cuda",
+                                                       dtype=torch.int32),
+                               ks=visible[0], ke=visible[1],
                                sample_rows=sample_rows,
                                plan=SimpleNamespace(sample_rows=list(range(tokens_n))))
 

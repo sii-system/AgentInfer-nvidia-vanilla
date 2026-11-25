@@ -246,19 +246,27 @@ class Glm53Model:
 
     @torch.inference_mode()
     def forward(self, tokens, ctx, latent, index_k, index_scale):
-        # latent/index_k/index_scale 是按层的外部缓存视图；ctx 提供位置、写入行与可见范围。
+        # latent/index_k/index_scale 是按槽位排列的连续缓存视图。
+        # ctx.pack_slots 是本次可见历史的物理槽位（按请求、按位置排序），
+        # 既用于 gather 紧凑的 index-K，也用于把 packed 列号回映成槽位。
         c = self.config
         kinds = self.layer_kinds(c)
         x = self.embed(tokens)
         positions = ctx.positions
+        visible = (ctx.ks, ctx.ke)
         full, slots, lens = 0, None, None
         for i, layer in enumerate(self.layers):
             h = self.norm(x, layer.input_norm)
             q_lora = self.q_lora_of(layer, h)
             if kinds[i] == "full":
-                logits = self.indexer(layer, h, q_lora, positions, index_k[full],
-                                      index_scale[full], ctx.write_rows, ctx.visible)
-                slots, lens = self.topk_slots(logits, ctx.visible, c["index_topk"])
+                self.write_index_k(layer, h, positions, index_k[full], index_scale[full],
+                                   ctx.write_rows)
+                packed_k = index_k[full][ctx.pack_slots]
+                packed_scale = index_scale[full][ctx.pack_slots]
+                logits = self.score_index(layer, h, q_lora, positions, packed_k, packed_scale,
+                                          visible)
+                raw, lens = self.topk_slots(logits, visible, c["index_topk"])
+                slots = torch.where(raw >= 0, ctx.pack_slots[raw.clamp(min=0)], raw)
                 full += 1
             # shared 层没有 indexer 权重，直接沿用上一个 full 层的 top-k。
             attn = self.mla(layer, h, q_lora, positions, latent[i], ctx.write_rows, slots, lens)
@@ -289,34 +297,38 @@ class Glm53Model:
         return flashinfer.rope.apply_rope_pos_ids(
             q, k, positions, interleave=True, rope_theta=self.config["rope_theta"])
 
-    def indexer(self, layer, x_norm, q_lora, positions, index_k, index_scale, write_rows, visible):
-        # DSA 打分：index-K 先写缓存再打分，可见历史含当前 token。
-        # 三个缩放因子缺一不可：头门控的 n_heads**-0.5、softmax 的 head_dim**-0.5、q 的反量化 scale。
+    def write_index_k(self, layer, x_norm, positions, index_k, index_scale, write_rows):
+        # index-K 先写缓存再打分：DSA 的可见历史包含当前 token。
         import torch.nn.functional as F
 
         from agent_infer.kernels import fp8_blockwise
 
         c = self.config
         head_dim = c["index_head_dim"]
-        n_heads = c["index_n_heads"]
-        rope_dim = c["qk_rope_head_dim"]
         eps = 1e-6  # indexer 的 LayerNorm 用 1e-6，与模型主体的 rms_norm_eps 不同
         k = fp8_blockwise.linear(x_norm, *layer.index_wk).float()
         k = F.layer_norm(k, (head_dim,), layer.index_k_norm.float(),
                          layer.index_k_norm_bias.float(), eps).to(torch.bfloat16)
-        k_pe = self.rope_tail(k.unsqueeze(1), positions, rope_dim).squeeze(1)
+        k_pe = self.rope_tail(k.unsqueeze(1), positions, c["qk_rope_head_dim"]).squeeze(1)
         k_fp8, k_scale = fp8_blockwise.per_token_group_quant(k_pe)
         index_k[write_rows] = k_fp8
         index_scale[write_rows] = k_scale.squeeze(-1)
 
+    def score_index(self, layer, x_norm, q_lora, positions, packed_k, packed_scale, visible):
+        # 三个缩放因子缺一不可：头门控的 n_heads**-0.5、softmax 的 head_dim**-0.5、q 的反量化 scale。
+        from agent_infer.kernels import fp8_blockwise
+
+        c = self.config
+        head_dim = c["index_head_dim"]
+        n_heads = c["index_n_heads"]
         q = fp8_blockwise.linear(q_lora, *layer.index_wq_b).view(-1, n_heads, head_dim)
-        q = self.rope_tail(q, positions, rope_dim)
+        q = self.rope_tail(q, positions, c["qk_rope_head_dim"])
         q_fp8, q_scale = fp8_blockwise.per_token_group_quant(q.reshape(-1, head_dim))
         gate = torch.mm(x_norm, layer.index_weights_proj.t(), out_dtype=torch.float32)
         # 头门控权重把 q 的 per-(token,head) 反量化 scale 一并折入。
         weights = gate * (n_heads ** -0.5) * q_scale.view(-1, n_heads) * (head_dim ** -0.5)
         ks, ke = visible
-        return self._mqa_logits(q_fp8.view(-1, n_heads, head_dim), index_k, index_scale,
+        return self._mqa_logits(q_fp8.view(-1, n_heads, head_dim), packed_k, packed_scale,
                                 weights.contiguous(), ks, ke)
 
     def rope_tail(self, x, positions, rope_dim):

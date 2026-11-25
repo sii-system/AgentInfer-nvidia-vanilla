@@ -32,20 +32,22 @@ def make_caches(model_config, length, batch=1):
     return latent, index_k, index_scale
 
 
-def build_ctx(positions, sample_rows):
+def build_ctx(positions, sample_rows, length):
+    # 冷缓存单请求：pack_slots 为恒等映射，ks=0，ke 含当前 token。
     positions = positions.to(torch.int64)
     return SimpleNamespace(
         positions=positions,
         write_rows=positions.clone(),
-        visible=(torch.zeros_like(positions, dtype=torch.int32),
-                 (positions + 1).to(torch.int32)),
+        pack_slots=torch.arange(length, device="cuda", dtype=torch.int32),
+        ks=torch.zeros_like(positions, dtype=torch.int32),
+        ke=(positions + 1).to(torch.int32),
         sample_rows=torch.tensor(sample_rows, device="cuda", dtype=torch.int64),
         plan=SimpleNamespace(sample_rows=list(sample_rows)),
     )
 
 
-def step(model, ids, positions, sample_rows, caches):
-    logits = model.forward(ids, build_ctx(positions, sample_rows), *caches)
+def step(model, ids, positions, sample_rows, caches, length):
+    logits = model.forward(ids, build_ctx(positions, sample_rows, length), *caches)
     torch.cuda.synchronize()
     return logits
 
@@ -75,7 +77,7 @@ def main():
     started = time.monotonic()
     logits = step(model, torch.tensor(prompt_ids, device="cuda", dtype=torch.int64),
                   torch.arange(len(prompt_ids), device="cuda"),
-                  [len(prompt_ids) - 1], caches)
+                  [len(prompt_ids) - 1], caches, length)
     if rank == 0:
         print(f"prefill {len(prompt_ids)} token: {time.monotonic() - started:.1f}s", flush=True)
 
@@ -84,7 +86,7 @@ def main():
     for i in range(args.tokens - 1):
         position = len(prompt_ids) + i
         logits = step(model, torch.tensor([produced[-1]], device="cuda", dtype=torch.int64),
-                      torch.tensor([position], device="cuda"), [0], caches)
+                      torch.tensor([position], device="cuda"), [0], caches, length)
         produced.append(int(logits.argmax(-1)[0]))
     if rank == 0:
         print(f"decode {args.tokens - 1} 步: {time.monotonic() - started:.1f}s", flush=True)

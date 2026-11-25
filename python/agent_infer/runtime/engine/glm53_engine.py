@@ -91,60 +91,33 @@ class Glm53Engine(Engine):
         ctx.sample_rows = device(plan.sample_rows)
         group = plan.cache_groups[0]
         ctx.write_rows = device(group.writes, torch.int64)
-        # 每个 token 只能看到自己位置及之前的历史。
-        ctx.visible = (torch.zeros_like(ctx.positions), (ctx.positions + 1).to(torch.int32))
-        ctx.slot_tables = self.slot_table(group, plan)
-        ctx.qo_indptr = plan.qo_indptr
+        self.fill_visible(ctx, group, plan)
         return ctx
 
-    def map_slots(self, ctx, slot_indices, slot_lens):
-        # 稀疏索引是历史位置，需要按所属请求回映成物理槽位。
-        qo = ctx.qo_indptr
-        mapped = torch.full_like(slot_indices, -1)
-        for r in range(len(qo) - 1):
-            rows = slice(qo[r], qo[r + 1])
-            table = ctx.slot_tables[r]
-            picked = slot_indices[rows]
-            valid = picked >= 0
-            clipped = picked.clamp(min=0, max=table.numel() - 1)
-            mapped[rows] = torch.where(valid, table[clipped], picked)
-        return mapped
-
-    def run_layers(self, ctx, tokens):
-        # 把模型前向拆成可见单元：先算位置与写入行，再交给模型。
-        model = self.model
-        kinds = Glm53Model.layer_kinds(model.config)
-        x = model.embed(tokens)
-        full, slots, lens = 0, None, None
-        for i, layer in enumerate(model.layers):
-            h = model.norm(x, layer.input_norm)
-            q_lora = model.q_lora_of(layer, h)
-            if kinds[i] == "full":
-                logits = model.indexer(layer, h, q_lora, ctx.positions, self.index_k[full],
-                                       self.index_scale[full], ctx.write_rows, ctx.visible)
-                raw, lens = model.topk_slots(logits, ctx.visible, model.config["index_topk"])
-                slots = self.map_slots(ctx, raw, lens)
-                full += 1
-            attn = model.mla(layer, h, q_lora, ctx.positions, self.latent[i],
-                             ctx.write_rows, slots, lens)
-            x = x + attn
-            h2 = model.norm(x, layer.post_norm)
-            x = x + (model.dense_mlp(layer, h2)
-                     if i < model.config["first_k_dense_replace"] else model.moe(layer, h2))
-        return x
+    def fill_visible(self, ctx, group, plan):
+        # pack_slots：本次可见历史的物理槽位，按请求顺序拼接。
+        # ks/ke：每个 token 在该紧凑缓冲中的可见窗口，ke 含当前 token。
+        tables = self.slot_table(group, plan)
+        qo = self._as_list(plan.qo_indptr)
+        starts, request_of = [], []
+        for r, table in enumerate(tables):
+            starts.append(sum(t.numel() for t in tables[:r]))
+            request_of.extend([r] * (qo[r + 1] - qo[r]))
+        total = sum(t.numel() for t in tables)
+        ctx.pack_slots = (torch.cat(tables).to("cuda", non_blocking=True)
+                          if total else torch.zeros(0, dtype=torch.int32, device="cuda"))
+        request = torch.tensor(request_of, dtype=torch.int64)
+        ctx.ks = (torch.tensor(starts, dtype=torch.int32)[request]).to("cuda", non_blocking=True)
+        ctx.ke = ctx.ks + ctx.positions + 1
 
     @torch.inference_mode()
     def forward(self, plan):
         with torch.cuda.stream(self.stream):
             ctx = self.prepare_context(plan)
             tokens = torch.where(ctx.tokens < 0, self.last_sampled_tokens[ctx.sources], ctx.tokens)
-            hidden = self.run_layers(ctx, tokens)
-            if len(plan.sample_rows):
-                normed = self.model.norm(hidden[ctx.sample_rows], self.model.final_norm)
-                ctx.logits = self.model.lm_head_logits(normed)
-            else:
-                ctx.logits = torch.empty((0, self.config["model_config"]["vocab_size"]),
-                                         device="cuda", dtype=torch.float32)
+            # 层循环只在模型里保留一份，Engine 只负责缓存绑定与上下文构造。
+            ctx.logits = self.model.forward(tokens, ctx, self.latent, self.index_k,
+                                            self.index_scale)
         return ctx
 
     @torch.inference_mode()
