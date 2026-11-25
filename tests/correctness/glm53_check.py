@@ -104,18 +104,22 @@ def check_cache_groups(config, world):
     assert len(groups) == 1 and groups[0].name == "glm53"
     spec: CacheGroupSpec = groups[0]
     kinds = Glm53Model.layer_kinds(config)
+    full = sum(1 for kind in kinds if kind == "full")
     latent = [t for t in spec.tensors if t.name.endswith(".latent")]
-    index = [t for t in spec.tensors if t.name.endswith(".index_row")]
+    index_k = [t for t in spec.tensors if t.name.endswith(".index_k")]
+    index_scale = [t for t in spec.tensors if t.name.endswith(".index_scale")]
     assert len(latent) == config["num_hidden_layers"] == 78
-    assert len(index) == sum(1 for kind in kinds if kind == "full") == 21
+    assert len(index_k) == len(index_scale) == full == 21
     for tensor in latent:
         assert tensor.shape == (page, config["kv_lora_rank"] + config["qk_rope_head_dim"])
         assert tensor.dtype == torch.bfloat16
-    for tensor in index:
-        assert tensor.shape == (page, config["index_head_dim"] + 4)
-        assert tensor.dtype == torch.uint8
+    for tensor in index_k:
+        assert tensor.shape == (page, config["index_head_dim"])
+        assert tensor.dtype == torch.float8_e4m3fn
+    for tensor in index_scale:
+        assert tensor.shape == (page,) and tensor.dtype == torch.float32
     assert spec.policy == "full" and spec.block_tokens == page == 64
-    assert spec.block_bytes == 78 * 64 * 576 * 2 + 21 * 64 * 132
+    assert spec.block_bytes == 78 * 64 * 576 * 2 + 21 * 64 * 128 + 21 * 64 * 4
 
 
 def block_quant_weight(weight):
@@ -185,7 +189,7 @@ def check_mla(config, world):
     model = Glm53Model.__new__(Glm53Model)
     model.config, model.rank, model.world, model.group = config, 0, world, None
     model.heads = config["num_attention_heads"] // world
-    tokens, history = 1, 64
+    tokens, history = 4, 64
     heads = model.heads
     qk_nope, rope_dim = config["qk_nope_head_dim"], config["qk_rope_head_dim"]
     kv_lora, v_dim = config["kv_lora_rank"], config["v_head_dim"]
@@ -197,13 +201,14 @@ def check_mla(config, world):
     positions = torch.arange(history - tokens, history, device="cuda", dtype=torch.int64)
     latent = torch.cat((latent_nope, k_pe_hist), dim=-1)
 
-    qo_indptr = torch.tensor([0, tokens], device="cuda", dtype=torch.int32)
-    kv_indptr = torch.tensor([0, history], device="cuda", dtype=torch.int32)
-    kv_indices = torch.arange(history, device="cuda", dtype=torch.int32)
-    kv_lens = torch.tensor([history], device="cuda", dtype=torch.int32)
+    # 每行可见历史是因果前缀，用 -1 填充到统一宽度、有效项保持在前。
+    slot_indices = torch.full((tokens, history), -1, dtype=torch.int32, device="cuda")
+    for t in range(tokens):
+        visible = int(positions[t].item()) + 1
+        slot_indices[t, :visible] = torch.arange(visible, device="cuda", dtype=torch.int32)
+    slot_lens = (positions + 1).to(torch.int32)
     write_rows = torch.arange(history - tokens, history, device="cuda", dtype=torch.int64)
-    got, row = model.mla(layer, x_norm, positions, latent, write_rows,
-                         qo_indptr, kv_indptr, kv_indices, kv_lens)
+    got, row, _ = model.mla(layer, x_norm, positions, latent, write_rows, slot_indices, slot_lens)
 
     # 参考：独立算一遍 q_abs / q_pe，再对全部历史做 softmax 与加权求和。
     q_lora = model.norm(fp8_blockwise.linear(x_norm, *layer.q_a), layer.q_a_norm)
@@ -221,6 +226,11 @@ def check_mla(config, world):
     q_abs = torch.einsum("thd,hdk->thk", q[..., :qk_nope].to(torch.float32), layer.w_kc.to(torch.float32))
     scores = torch.einsum("thk,sk->ths", q_abs, nope_now)
     scores += torch.einsum("thd,sd->ths", q_pe.to(torch.float32), pe_now)
+    # 因果掩码：第 t 行只能看到 positions[t] 及其之前的历史。
+    causal = torch.zeros(tokens, history, dtype=torch.bool, device="cuda")
+    for t in range(tokens):
+        causal[t, :int(positions[t].item()) + 1] = True
+    scores = scores.masked_fill(~causal.unsqueeze(1), float("-inf"))
     probs = torch.softmax(scores * config["qk_head_dim"] ** -0.5, dim=-1)
     # 先在 latent 空间对历史加权求和，再乘 w_vc 回到 v 空间（与吸收式等价）。
     context = torch.einsum("ths,sk->thk", probs, nope_now)
@@ -230,6 +240,86 @@ def check_mla(config, world):
     rel = ((got.to(torch.float32) - expect.to(torch.float32)).abs().max()
            / expect.to(torch.float32).abs().max()).item()
     assert rel < 5e-2, f"MLA 与参考偏差过大: rel={rel}"
+
+
+def build_indexer_layer(config, device="cuda"):
+    from agent_infer.kernels import fp8_blockwise
+
+    torch.manual_seed(31)
+    hidden = config["hidden_size"]
+    n_heads = config["index_n_heads"]
+    head_dim = config["index_head_dim"]
+    tok = torch.bfloat16
+
+    def quant(n, k):
+        return block_quant_weight(torch.randn(n, k, device=device, dtype=tok) * 0.05)
+
+    return SimpleNamespace(
+        index_wk=quant(head_dim, hidden),
+        index_weights_proj=torch.randn(n_heads, hidden, device=device, dtype=tok) * 0.1,
+        index_wq_b=quant(n_heads * head_dim, config["q_lora_rank"]),
+        index_k_norm=torch.randn(head_dim, device=device, dtype=tok) * 0.1 + 1.0,
+        index_k_norm_bias=torch.randn(head_dim, device=device, dtype=tok) * 0.01,
+    )
+
+
+def check_indexer(config, world):
+    # 校验 indexer 的组成：LayerNorm(含 bias, eps=1e-6)、RoPE 只转前 64 维、三个缩放因子。
+    import torch.nn.functional as F
+    from agent_infer.kernels import fp8_blockwise
+
+    model = Glm53Model.__new__(Glm53Model)
+    model.config, model.rank, model.world, model.group = config, 0, world, None
+    model.heads = config["num_attention_heads"] // world
+    layer = build_indexer_layer(config)
+    tokens, history = 4, 96
+    head_dim, n_heads = config["index_head_dim"], config["index_n_heads"]
+    rope_dim = config["qk_rope_head_dim"]
+
+    x_norm = torch.randn(tokens, config["hidden_size"], device="cuda", dtype=torch.bfloat16) * 0.1
+    q_lora_in = torch.randn(tokens, config["q_lora_rank"], device="cuda", dtype=torch.bfloat16) * 0.1
+    positions = torch.arange(history - tokens, history, device="cuda", dtype=torch.int64)
+    # 历史行的 index-K 预置为随机 fp8 与逐行 scale
+    index_k = (torch.randn(history, head_dim, device="cuda", dtype=torch.bfloat16) * 0.1
+               ).to(torch.float8_e4m3fn)
+    index_scale = torch.rand(history, device="cuda", dtype=torch.float32) * 0.01 + 1e-4
+    write_rows = torch.arange(history - tokens, history, device="cuda", dtype=torch.int64)
+    visible = (torch.zeros(tokens, device="cuda", dtype=torch.int32),
+               (positions + 1).to(torch.int32))
+    logits = model.indexer(layer, x_norm, q_lora_in, positions, index_k, index_scale,
+                           write_rows, visible)
+    assert tuple(logits.shape) == (tokens, history), tuple(logits.shape)
+
+    # 参考：独立重算 k/q、RoPE、量化与加权，逐步展开打分公式。
+    k = fp8_blockwise.linear(x_norm, *layer.index_wk).float()
+    k = F.layer_norm(k, (head_dim,), layer.index_k_norm.float(),
+                     layer.index_k_norm_bias.float(), 1e-6).to(torch.bfloat16)
+    k = model.rope_tail(k.unsqueeze(1), positions, rope_dim).squeeze(1)
+    k_fp8, k_scale = fp8_blockwise.per_token_group_quant(k)
+    q = fp8_blockwise.linear(q_lora_in, *layer.index_wq_b).view(-1, n_heads, head_dim)
+    q = model.rope_tail(q, positions, rope_dim)
+    q_fp8, q_scale = fp8_blockwise.per_token_group_quant(q.reshape(-1, head_dim))
+    gate = torch.mm(x_norm, layer.index_weights_proj.t(), out_dtype=torch.float32)
+    weights = gate * (n_heads ** -0.5) * q_scale.view(-1, n_heads) * (head_dim ** -0.5)
+    k_all = torch.cat((index_k[:history - tokens], k_fp8), dim=0).float()
+    scale_all = torch.cat((index_scale[:history - tokens], k_scale.squeeze(-1)), dim=0)
+    q_flat = q_fp8.view(tokens, n_heads, head_dim)
+    scores = torch.relu(torch.einsum("thd,sd->ths", q_flat.float(), k_all))
+    ref = (scores * weights.unsqueeze(-1)).sum(1) * scale_all.unsqueeze(0)
+    causal = torch.zeros(tokens, history, dtype=torch.bool, device="cuda")
+    for t in range(tokens):
+        causal[t, :int(positions[t].item()) + 1] = True
+    rel = ((logits - ref)[causal].abs().max() / ref[causal].abs().max()).item()
+    assert rel < 3e-2, f"indexer 打分与参考偏差过大: rel={rel}"
+
+    # top-k 槽位必须是有效、无重复、且越界项集中在尾部（kv_indptr 依赖这个前缀不变式）
+    slots, lengths = model.topk_slots(logits, visible, config["index_topk"])
+    for t in range(tokens):
+        count = int(lengths[t])
+        valid = slots[t, :count]
+        assert (valid >= 0).all() and (valid < int(positions[t]) + 1).all(), "top-k 越界"
+        assert len(torch.unique(valid)) == count, "top-k 出现重复槽位"
+        assert (slots[t, count:] == -1).all(), "越界项必须填 -1 且集中在尾部"
 
 
 def reduced_moe_config():
@@ -323,6 +413,8 @@ def main():
     print("fp8 块量化线性层: OK")
     check_mla(config, args.world)
     print("MLA 吸收式注意力: OK")
+    check_indexer(config, args.world)
+    print("DSA indexer 打分与 top-k: OK")
     # MoE 校验固定 world=1：中间维必须保持 128 的整数倍才能分组量化，TP 语义在并行校验里覆盖。
     check_moe(1)
     print("MoE 路由与专家 FFN: OK")

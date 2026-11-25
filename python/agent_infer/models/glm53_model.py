@@ -173,12 +173,14 @@ class Glm53Model:
         page = page_size_of(config)
         kinds = Glm53Model.layer_kinds(model)
         latent_dim = model["kv_lora_rank"] + model["qk_rope_head_dim"]
-        index_row = model["index_head_dim"] + 4
+        index_dim = model["index_head_dim"]
         tensors = [CacheTensorSpec(f"{i}.latent", (page, latent_dim), torch.bfloat16)
                    for i in range(model["num_hidden_layers"])]
-        tensors += [CacheTensorSpec(f"{i}.index_row", (page, index_row), torch.uint8)
+        # index-K 与它的 per-token scale 与 latent 同组：DSA 的 top-k 槽位要直接索引 latent 行。
+        tensors += [CacheTensorSpec(f"{i}.index_k", (page, index_dim), torch.float8_e4m3fn)
                     for i, kind in enumerate(kinds) if kind == "full"]
-        # latent 与 index-K 必须同组：DSA 的 top-k 槽位要直接索引 latent 行。
+        tensors += [CacheTensorSpec(f"{i}.index_scale", (page,), torch.float32)
+                    for i, kind in enumerate(kinds) if kind == "full"]
         return (CacheGroupSpec(0, "glm53", page, tuple(tensors)),)
 
     def moe(self, layer, x):
@@ -232,7 +234,75 @@ class Glm53Model:
         return flashinfer.rope.apply_rope_pos_ids(
             q, k, positions, interleave=True, rope_theta=self.config["rope_theta"])
 
-    def mla(self, layer, x_norm, positions, latent, write_rows, qo_indptr, kv_indptr, kv_indices, kv_lens):
+    def indexer(self, layer, x_norm, q_lora, positions, index_k, index_scale, write_rows, visible):
+        # DSA 打分：index-K 先写缓存再打分，可见历史含当前 token。
+        # 三个缩放因子缺一不可：头门控的 n_heads**-0.5、softmax 的 head_dim**-0.5、q 的反量化 scale。
+        import torch.nn.functional as F
+
+        from agent_infer.kernels import fp8_blockwise
+
+        c = self.config
+        head_dim = c["index_head_dim"]
+        n_heads = c["index_n_heads"]
+        rope_dim = c["qk_rope_head_dim"]
+        eps = 1e-6  # indexer 的 LayerNorm 用 1e-6，与模型主体的 rms_norm_eps 不同
+        k = fp8_blockwise.linear(x_norm, *layer.index_wk).float()
+        k = F.layer_norm(k, (head_dim,), layer.index_k_norm.float(),
+                         layer.index_k_norm_bias.float(), eps).to(torch.bfloat16)
+        k_pe = self.rope_tail(k.unsqueeze(1), positions, rope_dim).squeeze(1)
+        k_fp8, k_scale = fp8_blockwise.per_token_group_quant(k_pe)
+        index_k[write_rows] = k_fp8
+        index_scale[write_rows] = k_scale.squeeze(-1)
+
+        q = fp8_blockwise.linear(q_lora, *layer.index_wq_b).view(-1, n_heads, head_dim)
+        q = self.rope_tail(q, positions, rope_dim)
+        q_fp8, q_scale = fp8_blockwise.per_token_group_quant(q.reshape(-1, head_dim))
+        gate = torch.mm(x_norm, layer.index_weights_proj.t(), out_dtype=torch.float32)
+        # 头门控权重把 q 的 per-(token,head) 反量化 scale 一并折入。
+        weights = gate * (n_heads ** -0.5) * q_scale.view(-1, n_heads) * (head_dim ** -0.5)
+        ks, ke = visible
+        return self._mqa_logits(q_fp8.view(-1, n_heads, head_dim), index_k, index_scale,
+                                weights.contiguous(), ks, ke)
+
+    def rope_tail(self, x, positions, rope_dim):
+        # RoPE 只作用在最前面的 rope_dim 维，其余维度原样保留。
+        import flashinfer
+
+        head = x[..., :rope_dim]
+        _, rotated = flashinfer.rope.apply_rope_pos_ids(
+            head, head, positions, rotary_dim=rope_dim, interleave=True,
+            rope_theta=self.config["rope_theta"])
+        return torch.cat((rotated, x[..., rope_dim:]), dim=-1)
+
+    def _mqa_logits(self, q_fp8, k_fp8, k_scale, weights, ks, ke):
+        from agent_infer.kernels.fp8_blockwise import _deep_gemm
+
+        deep_gemm, _ = _deep_gemm()
+        return deep_gemm.fp8_mqa_logits(q_fp8, (k_fp8, k_scale), weights, ks, ke,
+                                        clean_logits=False)
+
+    def topk_slots(self, logits, visible, k):
+        # 窗口外是未清理的脏值，必须先掩码；有效项保持在前、越界填 -1。
+        import flashinfer
+
+        topk_slots = torch.full((logits.shape[0], k), -1, dtype=torch.int32, device=logits.device)
+        lengths = (visible[1] - visible[0]).clamp(min=0, max=k)
+        masked = logits.clone()
+        positions = torch.arange(logits.shape[1], device=logits.device).unsqueeze(0)
+        invalid = (positions < visible[0].unsqueeze(1)) | (positions >= visible[1].unsqueeze(1))
+        masked.masked_fill_(invalid, float("-inf"))
+        take = int(lengths.max().item())
+        if take == 0:
+            return topk_slots, lengths
+        width = min(k, take)
+        _, picked = flashinfer.top_k(masked[:, :take], width, sorted=True)
+        # 掩码成 -inf 的尾部项仍会被选中，按每行有效长度把它们改回 -1。
+        column = torch.arange(width, device=logits.device).unsqueeze(0)
+        picked = picked.to(torch.int32).masked_fill(column >= lengths.unsqueeze(1), -1)
+        topk_slots[:, :width] = picked
+        return topk_slots, lengths
+
+    def mla(self, layer, x_norm, positions, latent, write_rows, slot_indices, slot_lens):
         # 先把本步 KV 写进 latent 再 attend：DSA 的可见历史包含当前 token。
         # latent 的末 576 维布局是 [kv_lora 512 | rope 后的 k_pe 64]。
         from agent_infer.kernels import fp8_blockwise
@@ -253,29 +323,42 @@ class Glm53Model:
         # 吸收：q_nope 先乘 w_kc 落到 latent 空间，attention 输出再乘 w_vc 回到 v 空间。
         q_abs = torch.einsum("thd,hdk->thk", q[..., :qk_nope].to(torch.float32),
                              layer.w_kc.to(torch.float32)).to(torch.bfloat16)
-        wrapper = self._mla_wrapper(x_norm.shape[0], heads)
-        wrapper.plan(qo_indptr=qo_indptr, kv_indptr=kv_indptr, kv_indices=kv_indices,
-                     kv_len_arr=kv_lens, num_heads=heads, head_dim_ckv=c["kv_lora_rank"],
-                     head_dim_kpe=rope_dim, page_size=1, causal=False,
-                     sm_scale=c["qk_head_dim"] ** -0.5,
-                     q_data_type=torch.bfloat16, kv_data_type=torch.bfloat16)
-        # page_size=1 时期望 rank 3 视图：[页数, 1, 维度]。
-        ckv = latent[:, :c["kv_lora_rank"]].unsqueeze(1)
-        kpe = latent[:, c["kv_lora_rank"]:].unsqueeze(1)
-        attn = wrapper.run(q_abs, q_pe.contiguous(), ckv, kpe)
+        attn = self._sparse_mla(q_abs, q_pe.contiguous(), latent, slot_indices, slot_lens)
         out = torch.einsum("thk,hkv->thv", attn.to(torch.float32),
                            layer.w_vc.to(torch.float32)).to(torch.bfloat16)
-        return fp8_blockwise.linear(out.flatten(1), *layer.o), row
+        return fp8_blockwise.linear(out.flatten(1), *layer.o), row, q_lora
 
-    def _mla_wrapper(self, rows, heads):
-        # MLA 的 plan 每次调用都会回读元数据，复用同一 workspace 避免反复分配。
+    def _sparse_mla(self, q_abs, q_pe, latent, slot_indices, slot_lens):
+        # 每行 query 独立成 batch：无需 gather，且头数可随 TP 切分。
+        import torch as _torch
+
+        rows, k = slot_indices.shape
+        lengths = slot_lens.to(_torch.int32)
+        total = int(lengths.sum().item())
+        indptr = _torch.cat((_torch.zeros(1, dtype=_torch.int32, device=slot_indices.device),
+                             _torch.cumsum(lengths, 0))).to(_torch.int32)
+        # 按每行的有效前缀拼接：行间不能夹带 -1 填充，否则 indptr 会错位。
+        kv_indices = _torch.cat([slot_indices[t, :int(lengths[t])] for t in range(rows)]).contiguous()
+        assert kv_indices.numel() == total, "稀疏索引的有效长度与 kv_indptr 不一致"
+        qo_indptr = _torch.arange(rows + 1, dtype=_torch.int32, device=slot_indices.device)
+        wrapper = self._mla_wrapper(rows)
+        wrapper.plan(qo_indptr=qo_indptr, kv_indptr=indptr, kv_indices=kv_indices,
+                     kv_len_arr=slot_lens.to(_torch.int32), num_heads=self.heads,
+                     head_dim_ckv=self.config["kv_lora_rank"],
+                     head_dim_kpe=self.config["qk_rope_head_dim"], page_size=1, causal=False,
+                     sm_scale=self.config["qk_head_dim"] ** -0.5,
+                     q_data_type=_torch.bfloat16, kv_data_type=_torch.bfloat16)
+        return wrapper.run(q_abs, q_pe, latent[:, :self.config["kv_lora_rank"]].unsqueeze(1),
+                           latent[:, self.config["kv_lora_rank"]:].unsqueeze(1))
+
+    def _mla_wrapper(self, rows):
+        # MLA 的 plan 每次调用都会回读元数据，按行数复用 workspace 避免反复分配。
         import flashinfer
 
-        key = (rows, heads)
         cached = getattr(self, "_mla_wrappers", None)
         if cached is None:
             cached = self._mla_wrappers = {}
-        if key not in cached:
+        if rows not in cached:
             workspace = torch.empty(64 * 1024 ** 2, device="cuda", dtype=torch.uint8)
-            cached[key] = flashinfer.BatchMLAPagedAttentionWrapper(workspace)
-        return cached[key]
+            cached[rows] = flashinfer.BatchMLAPagedAttentionWrapper(workspace)
+        return cached[rows]
