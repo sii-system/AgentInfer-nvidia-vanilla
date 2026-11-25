@@ -215,6 +215,49 @@ class Glm53Model:
         # 栈的第 0 维是专家号，取出单个专家的 (权重, 块 scale)。
         return stack[0][expert], stack[1][expert]
 
+    def dense_mlp(self, layer, h):
+        from agent_infer.kernels import fp8_blockwise
+
+        hidden = torch.nn.functional.silu(fp8_blockwise.linear(h, *layer.gate))
+        hidden = hidden * fp8_blockwise.linear(h, *layer.up)
+        return fp8_blockwise.linear(hidden, *layer.down)
+
+    @torch.inference_mode()
+    def forward(self, tokens, ctx, latent, index_k, index_scale):
+        # latent/index_k/index_scale 是按层的外部缓存视图；ctx 提供位置、写入行与可见范围。
+        c = self.config
+        kinds = self.layer_kinds(c)
+        local = tokens - self.vocab_start
+        x = torch.nn.functional.embedding(local.clamp(0, self.local_vocab - 1), self.embedding)
+        x = self.reduce(x * ((local >= 0) & (local < self.local_vocab)).unsqueeze(-1))
+        positions = ctx.positions
+        full, slots, lens = 0, None, None
+        for i, layer in enumerate(self.layers):
+            h = self.norm(x, layer.input_norm)
+            q_lora = self.q_lora_of(layer, h)
+            if kinds[i] == "full":
+                logits = self.indexer(layer, h, q_lora, positions, index_k[full],
+                                      index_scale[full], ctx.write_rows, ctx.visible)
+                slots, lens = self.topk_slots(logits, ctx.visible, c["index_topk"])
+                full += 1
+            # shared 层没有 indexer 权重，直接沿用上一个 full 层的 top-k。
+            attn = self.mla(layer, h, q_lora, positions, latent[i], ctx.write_rows, slots, lens)
+            h2 = self.norm(x + attn, layer.post_norm)
+            x = x + attn
+            x = x + (self.dense_mlp(layer, h2) if i < c["first_k_dense_replace"]
+                     else self.moe(layer, h2))
+        if len(ctx.plan.sample_rows) == 0:
+            return torch.empty((0, c["vocab_size"]), device="cuda", dtype=torch.float32)
+        normed = self.norm(x[ctx.sample_rows], self.final_norm)
+        logits = torch.mm(normed, self.lm_head.t(), out_dtype=torch.float32)
+        if self.world > 1:
+            import torch.distributed as dist
+
+            gathered = [torch.empty_like(logits) for _ in range(self.world)]
+            dist.all_gather(gathered, logits, group=self.group)
+            logits = torch.cat(gathered, -1)
+        return logits
+
     def reduce(self, tensor):
         if self.world > 1:
             import torch.distributed as dist
@@ -302,7 +345,13 @@ class Glm53Model:
         topk_slots[:, :width] = picked
         return topk_slots, lengths
 
-    def mla(self, layer, x_norm, positions, latent, write_rows, slot_indices, slot_lens):
+    def q_lora_of(self, layer, x_norm):
+        # q_a + LayerNorm 的输出既喂 q_b，也喂 indexer 的 wq_b。
+        from agent_infer.kernels import fp8_blockwise
+
+        return self.norm(fp8_blockwise.linear(x_norm, *layer.q_a), layer.q_a_norm)
+
+    def mla(self, layer, x_norm, q_lora, positions, latent, write_rows, slot_indices, slot_lens):
         # 先把本步 KV 写进 latent 再 attend：DSA 的可见历史包含当前 token。
         # latent 的末 576 维布局是 [kv_lora 512 | rope 后的 k_pe 64]。
         from agent_infer.kernels import fp8_blockwise
@@ -311,7 +360,6 @@ class Glm53Model:
         qk_nope = self.config["qk_nope_head_dim"]
         rope_dim = self.config["qk_rope_head_dim"]
         c = self.config
-        q_lora = self.norm(fp8_blockwise.linear(x_norm, *layer.q_a), layer.q_a_norm)
         q = fp8_blockwise.linear(q_lora, *layer.q_b).view(-1, heads, qk_nope + rope_dim)
         kv_a = fp8_blockwise.linear(x_norm, *layer.kv_a)
         kv_lora = self.norm(kv_a[:, :c["kv_lora_rank"]], layer.kv_a_norm)
@@ -326,7 +374,7 @@ class Glm53Model:
         attn = self._sparse_mla(q_abs, q_pe.contiguous(), latent, slot_indices, slot_lens)
         out = torch.einsum("thk,hkv->thv", attn.to(torch.float32),
                            layer.w_vc.to(torch.float32)).to(torch.bfloat16)
-        return fp8_blockwise.linear(out.flatten(1), *layer.o), row, q_lora
+        return fp8_blockwise.linear(out.flatten(1), *layer.o)
 
     def _sparse_mla(self, q_abs, q_pe, latent, slot_indices, slot_lens):
         # 每行 query 独立成 batch：无需 gather，且头数可随 TP 切分。

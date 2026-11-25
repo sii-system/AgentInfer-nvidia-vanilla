@@ -208,7 +208,9 @@ def check_mla(config, world):
         slot_indices[t, :visible] = torch.arange(visible, device="cuda", dtype=torch.int32)
     slot_lens = (positions + 1).to(torch.int32)
     write_rows = torch.arange(history - tokens, history, device="cuda", dtype=torch.int64)
-    got, row, _ = model.mla(layer, x_norm, positions, latent, write_rows, slot_indices, slot_lens)
+    q_lora = model.q_lora_of(layer, x_norm)
+    got = model.mla(layer, x_norm, q_lora, positions, latent, write_rows, slot_indices, slot_lens)
+    row = latent[write_rows]
 
     # 参考：独立算一遍 q_abs / q_pe，再对全部历史做 softmax 与加权求和。
     q_lora = model.norm(fp8_blockwise.linear(x_norm, *layer.q_a), layer.q_a_norm)
@@ -393,6 +395,113 @@ def check_moe(world):
     assert rel < 5e-2, f"MoE 与参考偏差过大: rel={rel}"
 
 
+def reduced_full_config():
+    # 4 层缩配：只缩层数、专家数与词表，注意力维度保持真实值（MLA 核按 512 宽编译）。
+    return {
+        "hidden_size": 6144, "num_hidden_layers": 4, "num_attention_heads": 64,
+        "q_lora_rank": 2048, "kv_lora_rank": 512, "qk_nope_head_dim": 192,
+        "qk_rope_head_dim": 64, "qk_head_dim": 256, "v_head_dim": 256,
+        "index_n_heads": 32, "index_head_dim": 128, "index_topk": 64,
+        "indexer_types": ["full", "full", "full", "shared"],
+        "moe_intermediate_size": 256, "n_routed_experts": 8, "num_experts_per_tok": 2,
+        "first_k_dense_replace": 3, "intermediate_size": 256, "vocab_size": 1024,
+        "routed_scaling_factor": 2.5, "norm_topk_prob": True,
+        "scoring_func": "sigmoid", "topk_method": "noaux_tc", "n_group": 1, "topk_group": 1,
+        "rms_norm_eps": 1e-5, "rope_theta": 8000000, "tie_word_embeddings": False,
+    }
+
+
+def build_full_layer(cfg, index, device="cuda"):
+    tok = torch.bfloat16
+
+    def quant(n, k):
+        return block_quant_weight(torch.randn(n, k, device=device, dtype=tok) * 0.05)
+
+    def plain(n):
+        return torch.randn(n, device=device, dtype=tok) * 0.1 + 1.0
+
+    hidden, heads = cfg["hidden_size"], cfg["num_attention_heads"]
+    kv_lora, rope = cfg["kv_lora_rank"], cfg["qk_rope_head_dim"]
+    width = cfg["moe_intermediate_size"]
+    layer = SimpleNamespace(
+        input_norm=plain(hidden), post_norm=plain(hidden),
+        q_a=quant(cfg["q_lora_rank"], hidden), q_a_norm=plain(cfg["q_lora_rank"]),
+        q_b=quant(heads * (cfg["qk_nope_head_dim"] + rope), cfg["q_lora_rank"]),
+        kv_a=quant(kv_lora + rope, hidden), kv_a_norm=plain(kv_lora),
+        w_kc=torch.randn(heads, cfg["qk_nope_head_dim"], kv_lora, device=device, dtype=tok) * 0.05,
+        w_vc=torch.randn(heads, kv_lora, cfg["v_head_dim"], device=device, dtype=tok) * 0.05,
+        o=quant(hidden, heads * cfg["v_head_dim"]),
+    )
+    if cfg["indexer_types"][index] == "full":
+        layer.index_wk = quant(cfg["index_head_dim"], hidden)
+        layer.index_weights_proj = torch.randn(cfg["index_n_heads"], hidden, device=device, dtype=tok) * 0.1
+        layer.index_wq_b = quant(cfg["index_n_heads"] * cfg["index_head_dim"], cfg["q_lora_rank"])
+        layer.index_k_norm = plain(cfg["index_head_dim"])
+        layer.index_k_norm_bias = torch.randn(cfg["index_head_dim"], device=device, dtype=tok) * 0.01
+    if index < cfg["first_k_dense_replace"]:
+        layer.gate = quant(cfg["intermediate_size"], hidden)
+        layer.up = quant(cfg["intermediate_size"], hidden)
+        layer.down = quant(hidden, cfg["intermediate_size"])
+    else:
+        moe_layer = build_moe_layer(cfg, 1)
+        for name in ("moe_gate", "moe_bias", "moe_gate_up", "moe_down",
+                     "shared_gate", "shared_up", "shared_down"):
+            setattr(layer, name, getattr(moe_layer, name))
+    return layer
+
+
+def check_forward():
+    # 缩配端到端：走完 78 层结构（此处 4 层）的完整前向，验证编排、残差与层间 top-k carry。
+    cfg = reduced_full_config()
+    model = Glm53Model.__new__(Glm53Model)
+    model.config, model.rank, model.world, model.group = cfg, 0, 1, None
+    model.heads = cfg["num_attention_heads"]
+    model.local_vocab, model.vocab_start = cfg["vocab_size"], 0
+    torch.manual_seed(41)
+    model.embedding = torch.randn(cfg["vocab_size"], cfg["hidden_size"], device="cuda",
+                                  dtype=torch.bfloat16) * 0.05
+    model.lm_head = model.embedding
+    model.final_norm = torch.randn(cfg["hidden_size"], device="cuda", dtype=torch.bfloat16) * 0.1 + 1.0
+    model.layers = [build_full_layer(cfg, i) for i in range(cfg["num_hidden_layers"])]
+    assert not hasattr(model.layers[3], "index_wk"), "shared 层不应有 indexer 权重"
+
+    tokens_n, history = 3, 64
+    positions = torch.arange(history - tokens_n, history, device="cuda", dtype=torch.int64)
+    write_rows = torch.arange(history - tokens_n, history, device="cuda", dtype=torch.int64)
+    visible = (torch.zeros(tokens_n, device="cuda", dtype=torch.int32),
+               (positions + 1).to(torch.int32))
+    latent_dim = cfg["kv_lora_rank"] + cfg["qk_rope_head_dim"]
+    sample_rows = torch.arange(tokens_n, device="cuda", dtype=torch.int64)
+
+    def make_ctx():
+        # plan.sample_rows 与真实 BatchPlan 一样是 list；ctx.sample_rows 是设备侧张量。
+        return SimpleNamespace(positions=positions, write_rows=write_rows, visible=visible,
+                               sample_rows=sample_rows,
+                               plan=SimpleNamespace(sample_rows=list(range(tokens_n))))
+
+    def make_caches():
+        latent = tuple(torch.zeros(history, latent_dim, device="cuda", dtype=torch.bfloat16)
+                       for _ in range(cfg["num_hidden_layers"]))
+        index_k = tuple(torch.zeros(history, cfg["index_head_dim"], device="cuda",
+                                    dtype=torch.float8_e4m3fn) for _ in range(3))
+        index_scale = tuple(torch.zeros(history, device="cuda", dtype=torch.float32) for _ in range(3))
+        return latent, index_k, index_scale
+
+    tokens = torch.tensor([10, 200, 700], device="cuda", dtype=torch.int64)
+    latent, index_k, index_scale = make_caches()
+    logits = model.forward(tokens, make_ctx(), latent, index_k, index_scale)
+    assert tuple(logits.shape) == (tokens_n, cfg["vocab_size"]), tuple(logits.shape)
+    assert torch.isfinite(logits).all(), "前向出现非有限值"
+
+    # 同一输入在全新缓存上必须给出相同结果（缓存写入与 carry 不得跨次残留）
+    latent2, index_k2, index_scale2 = make_caches()
+    logits2 = model.forward(tokens, make_ctx(), latent2, index_k2, index_scale2)
+    assert torch.equal(logits, logits2), "同一输入两次前向结果不一致"
+
+    # shared 层必须写入自己的 latent 缓存（每层独立）
+    assert latent[3].abs().sum() > 0, "shared 层未写入 latent 缓存"
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", default="configs/glm53.yaml")
@@ -418,6 +527,8 @@ def main():
     # MoE 校验固定 world=1：中间维必须保持 128 的整数倍才能分组量化，TP 语义在并行校验里覆盖。
     check_moe(1)
     print("MoE 路由与专家 FFN: OK")
+    check_forward()
+    print("完整前向编排与层间 carry: OK")
     if not args.skip_load:
         check_reduced_load(config, args.world)
         print("缩配权重加载: OK")
