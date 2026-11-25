@@ -1,3 +1,13 @@
+# PP 的架构前提（已实测，勿再用旧写法）
+#
+# 单作业内用 dist.new_group 切 NCCL 子组在本环境不可用：8 卡作业里对 4-rank
+# NCCL 子组做一次 all_reduce 即报 ncclRemoteError（torch 2.14.1 / NCCL 2.30.7 /
+# 8xH200）。因此 PP 不能做成"一个 8 卡作业 + 两个子组"，而应做成
+# "两个独立实例，各自一个 torchrun 与 TP 宽度"，段边界走显式传输。
+#
+# 本脚本保留单作业写法仅作对照，不能作为 PP 的验证依据。
+# 段切分的数值正确性已由 glm53_check.py 的 check_pp_split 覆盖（atol=0）。
+
 import argparse
 import time
 from types import SimpleNamespace
