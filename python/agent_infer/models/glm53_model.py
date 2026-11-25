@@ -272,17 +272,19 @@ class Glm53Model:
         return tensor
 
     @torch.inference_mode()
-    def forward(self, tokens, ctx, latent, index_k, index_scale):
-        # latent/index_k/index_scale 是按槽位排列的连续缓存视图。
-        # ctx.pack_slots 是本次可见历史的物理槽位（按请求、按位置排序），
-        # 既用于 gather 紧凑的 index-K，也用于把 packed 列号回映成槽位。
+    def forward_layers(self, x, ctx, latent, index_k, index_scale, start, end, carry):
+        """跑 [start, end) 层。PP 下每段只持有自己的层，段间传递 hidden 与 top-k。
+
+        carry = (slots, lens, 已消费的 full 层序号)：top-k 索引要跨段传递，因为
+        段首可能是 shared 层，它没有 indexer 权重，必须复用上一段最后一个 full 层的结果。
+        """
         c = self.config
         kinds = self.layer_kinds(c)
-        x = self.check_finite("embed", self.embed(tokens))
         positions = ctx.positions
         visible = (ctx.ks, ctx.ke)
-        full, slots, lens = 0, None, None
-        for i, layer in enumerate(self.layers):
+        slots, lens, full = carry
+        for i in range(start, end):
+            layer = self.layers[i]
             h = self.check_finite(f"layer{i}.input_norm", self.norm(x, layer.input_norm))
             q_lora = self.q_lora_of(layer, h)
             if kinds[i] == "full":
@@ -297,7 +299,7 @@ class Glm53Model:
                 raw, lens = self.topk_slots(logits, visible, c["index_topk"])
                 slots = torch.where(raw >= 0, ctx.pack_slots[raw.clamp(min=0)], raw)
                 full += 1
-            # shared 层没有 indexer 权重，直接沿用上一个 full 层的 top-k。
+            # shared 层没有 indexer 权重，沿用上一个 full 层的 top-k（可能来自上一段）。
             attn = self.check_finite(
                 f"layer{i}.attn",
                 self.mla(layer, h, q_lora, positions, latent[i], ctx.write_rows, slots, lens))
@@ -307,6 +309,17 @@ class Glm53Model:
                 f"layer{i}.mlp",
                 x + (self.dense_mlp(layer, h2) if i < c["first_k_dense_replace"]
                      else self.moe(layer, h2)))
+        return x, (slots, lens, full)
+
+    @torch.inference_mode()
+    def forward(self, tokens, ctx, latent, index_k, index_scale):
+        # latent/index_k/index_scale 是按槽位排列的连续缓存视图。
+        # ctx.pack_slots 是本次可见历史的物理槽位（按请求、按位置排序），
+        # 既用于 gather 紧凑的 index-K，也用于把 packed 列号回映成槽位。
+        c = self.config
+        x = self.check_finite("embed", self.embed(tokens))
+        x, _ = self.forward_layers(x, ctx, latent, index_k, index_scale, 0, len(self.layers),
+                                   (None, None, 0))
         if len(ctx.plan.sample_rows) == 0:
             return torch.empty((0, c["vocab_size"]), device="cuda", dtype=torch.float32)
         return self.lm_head_logits(self.norm(x[ctx.sample_rows], self.final_norm))

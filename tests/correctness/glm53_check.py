@@ -333,6 +333,61 @@ def check_indexer(config, world):
         assert (slots[t, count:] == -1).all(), "越界项必须填 -1 且集中在尾部"
 
 
+def check_pp_split():
+    # 段切分正确性：把 4 层缩配模型切成 [0,3) 与 [3,4) 两段，第 4 层是 shared 层，
+    # 必须复用上一段第 3 层算出的 top-k。拼起来的结果要与整段前向完全一致。
+    cfg = reduced_full_config()
+    model = Glm53Model.__new__(Glm53Model)
+    model.config, model.rank, model.world, model.group = cfg, 0, 1, None
+    model.heads = cfg["num_attention_heads"]
+    model.local_vocab, model.vocab_start = cfg["vocab_size"], 0
+    torch.manual_seed(47)
+    model.embedding = torch.randn(cfg["vocab_size"], cfg["hidden_size"], device="cuda",
+                                  dtype=torch.bfloat16) * 0.05
+    model.lm_head = model.embedding
+    model.final_norm = torch.randn(cfg["hidden_size"], device="cuda", dtype=torch.bfloat16) * 0.1 + 1.0
+    model.layers = [build_full_layer(cfg, i, 1) for i in range(cfg["num_hidden_layers"])]
+
+    tokens_n, history = 3, 64
+    positions = torch.arange(history - tokens_n, history, device="cuda", dtype=torch.int64)
+    sample_rows = torch.arange(tokens_n, device="cuda", dtype=torch.int64)
+    ctx = SimpleNamespace(positions=positions, write_rows=positions.clone(),
+                          pack_slots=torch.arange(history, device="cuda", dtype=torch.int32),
+                          ks=torch.zeros(tokens_n, device="cuda", dtype=torch.int32),
+                          ke=(positions + 1).to(torch.int32), sample_rows=sample_rows,
+                          plan=SimpleNamespace(sample_rows=list(range(tokens_n))))
+    latent_dim = cfg["kv_lora_rank"] + cfg["qk_rope_head_dim"]
+    kinds = cfg["indexer_types"]
+    full_count = sum(1 for kind in kinds if kind == "full")
+
+    def caches():
+        latent = tuple(torch.zeros(history, latent_dim, device="cuda", dtype=torch.bfloat16)
+                       for _ in range(cfg["num_hidden_layers"]))
+        index_k = tuple(torch.zeros(history, cfg["index_head_dim"], device="cuda",
+                                    dtype=torch.float8_e4m3fn) for _ in range(full_count))
+        index_scale = tuple(torch.zeros(history, device="cuda", dtype=torch.float32)
+                            for _ in range(full_count))
+        return latent, index_k, index_scale
+
+    tokens = torch.tensor([10, 200, 700], device="cuda", dtype=torch.int64)
+    cache = caches()
+    whole = model.forward(tokens, ctx, *cache)
+
+    cache2 = caches()
+    split = 3
+    x = model.embed(tokens)
+    x, carry = model.forward_layers(x, ctx, cache2[0], cache2[1], cache2[2], 0, split,
+                                    (None, None, 0))
+    assert carry[0] is not None, "第一段应产出 top-k 索引供第二段继承"
+    x, _ = model.forward_layers(x, ctx, cache2[0], cache2[1], cache2[2], split,
+                                cfg["num_hidden_layers"], carry)
+    stitched = model.lm_head_logits(model.norm(x[sample_rows], model.final_norm))
+
+    assert torch.allclose(whole, stitched, rtol=0, atol=0), "段切分结果与整段前向不一致"
+    # 第二段首层是 shared 层，若没有继承索引会直接崩，这里再确认段首确实是 shared
+    assert kinds[split] == "shared", "该用例要求切分点落在 shared 层之前"
+
+
 def reduced_moe_config():
     # 缩小维度只为让 MoE 校验跑得快，路由与专家计算的过程与真实配置一致。
     return {
@@ -548,6 +603,8 @@ def main():
     print("MoE 路由与专家 FFN: OK")
     check_forward()
     print("完整前向编排与层间 carry: OK")
+    check_pp_split()
+    print("PP 段切分（跨段继承 top-k）: OK")
     if not args.skip_load:
         check_reduced_load(config, args.world)
         print("缩配权重加载: OK")
