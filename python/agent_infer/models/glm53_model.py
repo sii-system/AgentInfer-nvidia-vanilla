@@ -418,9 +418,11 @@ class Glm53Model:
         """MTP 草稿：把主模型最后一层 hidden 与下一 token 的嵌入拼接投影后，
         再过一遍与主层同构的层体，最后用共享 embedding 算 logits。"""
         assert self.mtp_layer is not None, "未加载 MTP 层"
+        # 与 SGLang 的 MTP 一致：enorm 作用在输入 token 的嵌入上，
+        # hnorm 作用在上一层 hidden 上（两者不可对调）。
         e = self.embed(next_ids)
-        joined = torch.cat([self.norm(x_last, self.mtp_layer.enorm),
-                            self.norm(e, self.mtp_layer.hnorm)], dim=-1)
+        joined = torch.cat([self.norm(e, self.mtp_layer.enorm),
+                            self.norm(x_last, self.mtp_layer.hnorm)], dim=-1)
         # eh_proj 是 BF16（非块量化），直接矩阵乘。
         h = torch.mm(joined, self.mtp_layer.eh_proj.t(), out_dtype=torch.bfloat16)
         index = self.config["num_hidden_layers"]
