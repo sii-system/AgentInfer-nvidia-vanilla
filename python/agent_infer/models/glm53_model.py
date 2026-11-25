@@ -364,10 +364,12 @@ class Glm53Model:
         if width == 0:
             return topk_slots, lengths
         # 解码阶段只取可见前缀，切片本身不连续，topk 核要求连续输入。
-        scores, picked = flashinfer.top_k(masked.contiguous(), width, sorted=True)
-        # masked 保留的是绝对列号，picked 已是绝对偏移，无需再加 ks。
-        # 被掩成 -inf 的尾部项会被选中，按分数把它们改回 -1；排序保证有效项在前。
-        picked = picked.to(torch.int32).masked_fill(torch.isinf(scores), -1)
+        assert take <= columns, f"可见窗口 {take} 超出紧凑缓冲 {columns}"
+        _, picked = flashinfer.top_k(masked.contiguous(), width, sorted=True)
+        # 结构判据：有效列恰为 [ks, ks + lengths)，与分数是否有限无关；
+        # 用 isinf 会被 NaN（排序时视为最大）与 +inf 同时骗过。
+        limit = visible[0].unsqueeze(1) + lengths.unsqueeze(1)
+        picked = picked.to(torch.int32).masked_fill(picked >= limit, -1)
         topk_slots[:, :width] = picked
         return topk_slots, lengths
 
@@ -413,7 +415,9 @@ class Glm53Model:
                              _torch.cumsum(lengths, 0))).to(_torch.int32)
         # 按每行的有效前缀拼接：行间不能夹带 -1 填充，否则 indptr 会错位。
         kv_indices = _torch.cat([slot_indices[t, :int(lengths[t])] for t in range(rows)]).contiguous()
+        # 上面按同一 lengths 切片，numel 恒等于 total，真正要守的是前缀里没有无效槽位。
         assert kv_indices.numel() == total, "稀疏索引的有效长度与 kv_indptr 不一致"
+        assert bool((kv_indices >= 0).all()), "有效前缀里出现了无效槽位"
         qo_indptr = _torch.arange(rows + 1, dtype=_torch.int32, device=slot_indices.device)
         wrapper = self._mla_wrapper()
         wrapper.plan(qo_indptr=qo_indptr, kv_indptr=indptr, kv_indices=kv_indices,

@@ -44,10 +44,14 @@ class Glm53Engine(Engine):
         return self.model_type(model_config, rank, world, group)
 
     def bind_cache(self):
+        from agent_infer.runtime.cache import TokenMajorGmemPool
+
         model = self.config["model_config"]
         layers = model["num_hidden_layers"]
         kinds = Glm53Model.layer_kinds(model)
-        # token_major 池下每个张量已是 [槽位数, 维度] 的连续视图，槽位即行号。
+        # 只有 token-major 池的视图是 [槽位数, 维度]；其它布局下槽位与行号不一致。
+        assert isinstance(self.cache_pool, TokenMajorGmemPool), "GLM-5.3 需要 token_major 缓存池"
+        # 槽位即行号，无需再做页内换算。
         self.latent = tuple(self.cache_pool.view(0, f"{i}.latent") for i in range(layers))
         self.index_k = tuple(self.cache_pool.view(0, f"{i}.index_k")
                              for i, kind in enumerate(kinds) if kind == "full")
@@ -113,6 +117,9 @@ class Glm53Engine(Engine):
         request = torch.tensor(request_of, dtype=torch.int64)
         ctx.ks = (torch.tensor(starts, dtype=torch.int32)[request]).to("cuda", non_blocking=True)
         ctx.ke = ctx.ks + ctx.positions + 1
+        # 窗口右端必须在紧凑缓冲内：这条不成立说明页表与 positions 不同源（例如 window 组）。
+        assert int(ctx.ke.max()) <= ctx.pack_slots.numel(), (
+            f"可见窗口 {int(ctx.ke.max())} 超出紧凑缓冲 {ctx.pack_slots.numel()}")
 
     @torch.inference_mode()
     def forward(self, plan):

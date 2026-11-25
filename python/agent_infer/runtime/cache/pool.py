@@ -55,6 +55,10 @@ class TokenMajorGmemPool(GmemPool):
         for group, count in zip(self.groups, self.capacities):
             rows = count * group.block_tokens
             for tensor in group.tensors:
+                # 行数与行字节必须同源，否则 arena 大小与视图会静默错位。
+                assert tensor.shape[0] == group.block_tokens, (
+                    f"{tensor.name} 的首维 {tensor.shape[0]} 必须等于 block_tokens {group.block_tokens}")
+                assert tensor.nbytes % tensor.shape[0] == 0
                 row_bytes = tensor.nbytes // tensor.shape[0]
                 raw = torch.empty(rows * row_bytes, device="cuda", dtype=torch.uint8)
                 self.storage.append(raw)
