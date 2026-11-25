@@ -35,6 +35,8 @@ class Glm53Model:
         assert 0 <= self.start_layer < self.end_layer <= layers, "层区间无效"
         if weights is None:
             weights = self.load_weights(config, rank, world, self.start_layer, self.end_layer)
+            # MTP 层单独加载后并入同一份扁平字典，装配时按 mtp. 前缀分流。
+            # MTP 层已在 load_weights 内部一并取回，这里不再另开加载会话。
         self.bind_weights(weights)
 
     @staticmethod
@@ -48,7 +50,7 @@ class Glm53Model:
         return tuple(kinds)
 
     @staticmethod
-    def load_weights(c, rank, world, start_layer=0, end_layer=None):
+    def load_weights(c, rank, world, start_layer=0, end_layer=None, loader=None):
         hidden = c["hidden_size"]
         heads = c["num_attention_heads"] // world
         qk = c["qk_nope_head_dim"]
@@ -64,7 +66,10 @@ class Glm53Model:
         kinds = Glm53Model.layer_kinds(c)
 
         with ExitStack() as stack:
-            loader = stack.enter_context(open_checkpoint_loader(c["checkpoint_path"]))
+            # 传入 loader 时复用调用方的会话：host 缓存 daemon 经不起每个 rank
+            # 开两个加载会话，客户端异常断连会把 daemon 一起带走。
+            loader = loader or stack.enter_context(
+                open_checkpoint_loader(c["checkpoint_path"]))
 
             def raw(name):
                 return loader.cuda(name)
@@ -145,28 +150,28 @@ class Glm53Model:
                     else:
                         weights[f"{i}.{name}"] = value
                 assert len(entry) >= 9, f"层 {i} 权重项过少"
+            # 完整加载时顺带取 MTP 层，与主层共用同一个加载会话。
+            if c.get("mtp_layers", 0) > 0 and start_layer == 0 and end_layer is None:
+                weights |= Glm53Model.load_mtp_weights(loader, c, rank, world)
         return weights
 
     @staticmethod
-    def load_mtp_weights(c, rank, world):
+    def load_mtp_weights(loader, c, rank, world):
         """加载 MTP 层：层 num_hidden_layers 是一个完整的 GLM-5.3 层，外加
         eh_proj / enorm / hnorm / shared_head.norm 四个特有张量。
-        复用主层加载逻辑，避免两套切片规则。"""
-        from contextlib import ExitStack
-
+        复用调用方已打开的 loader，避免每个 rank 开两个加载会话。"""
         index = c["num_hidden_layers"]
-        with ExitStack() as stack:
-            loader = stack.enter_context(open_checkpoint_loader(c["checkpoint_path"]))
-            inner = Glm53Model.load_weights(c, rank, world, index, index + 1)
-            prefix = f"model.layers.{index}."
-            weights = {f"mtp.{key.split('.', 1)[1]}": value
-                       for key, value in inner.items() if key.startswith(f"{index}.")}
-            # 这四个是 BF16，不走块量化，直接整块取。
-            weights["mtp.eh_proj"] = loader.cuda(prefix + "eh_proj.weight").contiguous()
-            weights["mtp.enorm"] = loader.cuda(prefix + "enorm.weight").contiguous()
-            weights["mtp.hnorm"] = loader.cuda(prefix + "hnorm.weight").contiguous()
-            weights["mtp.shared_head_norm"] = loader.cuda(
-                prefix + "shared_head.norm.weight").contiguous()
+        prefix = f"model.layers.{index}."
+        inner = Glm53Model.load_weights(c, rank, world, index, index + 1, loader=loader)
+        weights = {f"mtp.{key.split('.', 1)[1]}": value
+                   for key, value in inner.items() if key.startswith(f"{index}.")}
+        assert weights, "MTP 层权重为空"
+        # 这四个是 BF16，不走块量化，直接整块取。
+        weights["mtp.eh_proj"] = loader.cuda(prefix + "eh_proj.weight").contiguous()
+        weights["mtp.enorm"] = loader.cuda(prefix + "enorm.weight").contiguous()
+        weights["mtp.hnorm"] = loader.cuda(prefix + "hnorm.weight").contiguous()
+        weights["mtp.shared_head_norm"] = loader.cuda(
+            prefix + "shared_head.norm.weight").contiguous()
         eh_proj = weights["mtp.eh_proj"]
         assert tuple(eh_proj.shape) == (c["hidden_size"], 2 * c["hidden_size"]), tuple(eh_proj.shape)
         return weights
@@ -376,7 +381,7 @@ class Glm53Model:
         return x, (slots, lens, full)
 
     @torch.inference_mode()
-    def forward(self, tokens, ctx, latent, index_k, index_scale):
+    def forward(self, tokens, ctx, latent, index_k, index_scale, return_hidden=False):
         # latent/index_k/index_scale 是按槽位排列的连续缓存视图。
         # ctx.pack_slots 是本次可见历史的物理槽位（按请求、按位置排序），
         # 既用于 gather 紧凑的 index-K，也用于把 packed 列号回映成槽位。
@@ -385,8 +390,11 @@ class Glm53Model:
         x, _ = self.forward_layers(x, ctx, latent, index_k, index_scale, 0, len(self.layers),
                                    (None, None, 0))
         if len(ctx.plan.sample_rows) == 0:
-            return torch.empty((0, c["vocab_size"]), device="cuda", dtype=torch.float32)
-        return self.lm_head_logits(self.norm(x[ctx.sample_rows], self.final_norm))
+            logits = torch.empty((0, c["vocab_size"]), device="cuda", dtype=torch.float32)
+            return (logits, x) if return_hidden else logits
+        logits = self.lm_head_logits(self.norm(x[ctx.sample_rows], self.final_norm))
+        # MTP 需要主模型最后一层的 hidden，按需一并返回。
+        return (logits, x) if return_hidden else logits
 
     def reduce(self, tensor):
         if self.world > 1:
