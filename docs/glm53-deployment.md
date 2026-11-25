@@ -22,7 +22,7 @@ cache_group_blocks: {glm53: 64}
 | **TP8** | 权重 88.3 GiB/卡；真实续写 `The capital of France is → " Paris. Distance from Paris to Lyon is 392 km, while flying time"`；前缀命中 192/200 token | ✅ 唯一正向 |
 | **热重载（host 缓存）** | 冷启动 900 s → 页缓存热 214 s → host 缓存 **89 s**（10.1×）；daemon 填充 563.9 s、锁页 755.6 GB | ✅ 有条件 |
 | **device 权重缓存** | daemon 启动即 OOM：需 88.3 GiB 权重 + 88.3 GiB IPC 打包区 = 176.6 GiB > 141 GiB | ❌ 结构性不可行 |
-| **PP2×TP4** | 两实例各 89.3 / 86.6 GiB；顺序验证与 TP8 逐 token 一致；段边界往返 **387 ms/步** 而单段解码约 300 ms/步 | ⚠️ 串行净亏损 |
+| **PP2×TP4** | 两实例各 89.3 / 89.1 GiB，磁盘加载各约 78 s；首个 token 12089 与 TP8 单段一致；段边界往返 **387 ms/步** 而单段解码约 300 ms/步 | ⚠️ 串行净亏损 |
 | **DCP2** | LSE 合并相对误差 6.7e-3（bf16 量级）；层内切分与整体一致 | ❌ 装不下（见下） |
 | **MTP** | 真实权重接受率 63.6%~83.3%；投机解码主模型前向 12→7 次；但墙钟 973 vs 774 ms/token | ⚠️ 正确但当前不快 |
 
@@ -56,7 +56,11 @@ cache_group_blocks: {glm53: 64}
 | `merge_dcp` 缺 nan 清洗 | 与 SGLang 的 `cp_lse_ag_out_rs` 对齐，避免全 `-inf` 行产生 nan 进入残差流 |
 | MTP 子加载白搬 embedding/lm_head | 加 `skip_shared`，省下约 3.5 GiB 峰值搬运 |
 | `fill_visible` 对 `first_block == 0` 的隐式依赖 | 在 `cache_groups` 里显式写 `policy="full"` 并注明耦合 |
-| 池里 `nbytes % shape[0] == 0` 恒真断言 | 改为校验 spec 首维恰为每块 token 数 |
+| 池里 `nbytes % shape[0] == 0` 恒真断言 | 撤销被上一行蕴含的不可达断言，注释说明该层由首维校验保证 |
+| `extra_layers` 登记行被写进 raise 之后成死代码 | 移到 `mtp_layer is not None` 分支内无条件执行。**这是第四轮修复引入的回归** |
+| MTP 存在性断言误伤 PP 头段 | 改为按 `owns_tail`（`end_layer >= num_hidden_layers`）判定 |
+| 递归防护仅依赖 `include_mtp` 关键字 | 增加结构性守卫 `start_layer < num_hidden_layers` |
+| `merge_dcp` 的 LSE 失败但 out 静默清零 | 两条有限性校验都改到 `GLM53_TRACE` 下，与同文件其它会强制同步的校验一致 |
 
 ### 未修（需要设计决策或硬件条件）
 
@@ -91,3 +95,29 @@ cache_group_blocks: {glm53: 64}
 
 1. **先做最小实验再写实现**。PP 我连续 8 轮没解决，直到用 30 秒的最小实验发现"单作业内切 NCCL 子组在本环境不可用"，随后改双实例一轮成功。DCP 一开始就按这个顺序做，一轮拿到结果。
 2. **异步设备断言会指错地方**。一次 `index out of bounds` 拖到 `flashinfer.rmsnorm` 才同步暴露，栈顶完全误导；用 `CUDA_LAUNCH_BLOCKING=1` 或在可疑点加同步才能定位。同理，"加同步就正常"往往指向**测试侧的读取竞争**，而不是模型 bug。
+
+## 七、审查教训：修复本身需要被再审
+
+五轮 agent team 审查里，后三轮发现的都是**前一轮修复引入的新问题**：
+
+| 轮次 | 发现 | 来源 |
+|---|---|---|
+| 第三轮 | 审查 MTP/DCP/池/Engine 上下文 | 从未审过的新代码 |
+| 第四轮 | 断言写进永真条件、PP 尾段静默不加载 MTP、递归导致 OOM | **第三轮修复引入** |
+| 第五轮 | `extra_layers` 登记成死代码、PP 头段启动即崩 | **第四轮修复引入** |
+
+其中"断言写在永真条件里"这一类错误出现了**两次**（第四轮修掉了第三轮的同类问题，第五轮又新引入一处）。规律是：改动越靠近装配与断言这类"元逻辑"，越容易自伤，因为它们的正确性无法被常规数值测试发现。
+
+另一条具体教训：**第四轮我报告"MTP 权重 37 项通过"，但那只验证了 `load_mtp_weights` 本身，没有覆盖装配后的 `extra_layers`**，导致死代码回归被漏掉。验证必须覆盖到实际使用路径——最终改用"投机解码端到端跑通"才证实修好。
+
+## 八、最终验证状态
+
+| 验证项 | 结果 |
+|---|---|
+| 组件校验 13 项 | 全部通过 |
+| Engine 级测试（合成权重） | 槽位分配 / 可见窗口 / 多请求隔离 / 正常结束 通过 |
+| Engine 级测试（真实权重） | 长 prompt 前缀命中 200 → 8 行 |
+| 真实权重生成 | `The capital of France is → " Paris. Distance from Paris to Lyon is 392 km, while flying time"` |
+| MTP 投机解码 | 12 token、主模型前向 7 次、接受率 5/6、输出与 greedy 逐 token 一致 |
+| PP2×TP4 | 两段构造正常、首个 token 12089 与 TP8 单段一致 |
+| DCP 合并 | 两路 LSE 合并与层内切分均与整体计算一致（相对误差 6.7e-3） |
