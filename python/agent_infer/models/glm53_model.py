@@ -209,19 +209,26 @@ class Glm53Model:
         # 共享专家不参与路由，也不乘 routed_scaling_factor。
         hidden = torch.nn.functional.silu(fp8_blockwise.linear(x, *layer.shared_gate))
         hidden = hidden * fp8_blockwise.linear(x, *layer.shared_up)
-        return out + fp8_blockwise.linear(hidden, *layer.shared_down)
+        # 专家 down 与共享 down 都只算了本 rank 的中间维切片，合并后统一归约一次。
+        return self.reduce(out + fp8_blockwise.linear(hidden, *layer.shared_down))
 
     @staticmethod
     def expert_slice(stack, expert):
         # 栈的第 0 维是专家号，取出单个专家的 (权重, 块 scale)。
         return stack[0][expert], stack[1][expert]
 
+    def row_linear(self, x, weight_and_scale):
+        # 行并行投影只得到本 rank 的部分和，必须跨 TP 归约后再用。
+        from agent_infer.kernels import fp8_blockwise
+
+        return self.reduce(fp8_blockwise.linear(x, *weight_and_scale))
+
     def dense_mlp(self, layer, h):
         from agent_infer.kernels import fp8_blockwise
 
         hidden = torch.nn.functional.silu(fp8_blockwise.linear(h, *layer.gate))
         hidden = hidden * fp8_blockwise.linear(h, *layer.up)
-        return fp8_blockwise.linear(hidden, *layer.down)
+        return self.row_linear(hidden, layer.down)
 
     def embed(self, tokens):
         # 词表按 TP 分片，越界行先夹取再用掩码归零，保证 all_reduce 后是完整嵌入。
@@ -343,7 +350,8 @@ class Glm53Model:
         if take == 0:
             return topk_slots, lengths
         width = min(k, take)
-        _, picked = flashinfer.top_k(masked[:, :take], width, sorted=True)
+        # 解码阶段只取可见前缀，切片本身不连续，topk 核要求连续输入。
+        _, picked = flashinfer.top_k(masked[:, :take].contiguous(), width, sorted=True)
         # 掩码成 -inf 的尾部项仍会被选中，按每行有效长度把它们改回 -1。
         column = torch.arange(width, device=logits.device).unsqueeze(0)
         picked = picked.to(torch.int32).masked_fill(column >= lengths.unsqueeze(1), -1)
@@ -379,7 +387,7 @@ class Glm53Model:
         attn = self._sparse_mla(q_abs, q_pe.contiguous(), latent, slot_indices, slot_lens)
         out = torch.einsum("thk,hkv->thv", attn.to(torch.float32),
                            layer.w_vc.to(torch.float32)).to(torch.bfloat16)
-        return fp8_blockwise.linear(out.flatten(1), *layer.o)
+        return self.row_linear(out.flatten(1), layer.o)
 
     def _sparse_mla(self, q_abs, q_pe, latent, slot_indices, slot_lens):
         # 每行 query 独立成 batch：无需 gather，且头数可随 TP 切分。

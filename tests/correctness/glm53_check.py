@@ -520,9 +520,11 @@ def main():
     print("缓存组: OK")
     check_fp8_linear()
     print("fp8 块量化线性层: OK")
-    check_mla(config, args.world)
+    # MLA 与 indexer 的数值校验用 world=1：单卡持有全部头，行并行归约才是闭合的；
+    # TP 切分由真实 TP8 端到端运行覆盖。
+    check_mla(config, 1)
     print("MLA 吸收式注意力: OK")
-    check_indexer(config, args.world)
+    check_indexer(config, 1)
     print("DSA indexer 打分与 top-k: OK")
     # MoE 校验固定 world=1：中间维必须保持 128 的整数倍才能分组量化，TP 语义在并行校验里覆盖。
     check_moe(1)
