@@ -244,6 +244,18 @@ class Glm53Model:
             logits = torch.cat(gathered, -1)
         return logits
 
+    @staticmethod
+    def check_finite(stage, tensor):
+        # 排查数值问题时用：定位第一个出现非有限值的阶段。
+        import os
+
+        if not os.environ.get("GLM53_TRACE"):
+            return tensor
+        if not bool(torch.isfinite(tensor).all()):
+            bad = int((~torch.isfinite(tensor)).sum())
+            raise RuntimeError(f"{stage} 出现 {bad} 个非有限值，形状 {tuple(tensor.shape)}")
+        return tensor
+
     @torch.inference_mode()
     def forward(self, tokens, ctx, latent, index_k, index_scale):
         # latent/index_k/index_scale 是按槽位排列的连续缓存视图。
@@ -251,29 +263,35 @@ class Glm53Model:
         # 既用于 gather 紧凑的 index-K，也用于把 packed 列号回映成槽位。
         c = self.config
         kinds = self.layer_kinds(c)
-        x = self.embed(tokens)
+        x = self.check_finite("embed", self.embed(tokens))
         positions = ctx.positions
         visible = (ctx.ks, ctx.ke)
         full, slots, lens = 0, None, None
         for i, layer in enumerate(self.layers):
-            h = self.norm(x, layer.input_norm)
+            h = self.check_finite(f"layer{i}.input_norm", self.norm(x, layer.input_norm))
             q_lora = self.q_lora_of(layer, h)
             if kinds[i] == "full":
                 self.write_index_k(layer, h, positions, index_k[full], index_scale[full],
                                    ctx.write_rows)
                 packed_k = index_k[full][ctx.pack_slots]
                 packed_scale = index_scale[full][ctx.pack_slots]
-                logits = self.score_index(layer, h, q_lora, positions, packed_k, packed_scale,
-                                          visible)
+                logits = self.check_finite(
+                    f"layer{i}.index_logits",
+                    self.score_index(layer, h, q_lora, positions, packed_k, packed_scale,
+                                     visible))
                 raw, lens = self.topk_slots(logits, visible, c["index_topk"])
                 slots = torch.where(raw >= 0, ctx.pack_slots[raw.clamp(min=0)], raw)
                 full += 1
             # shared 层没有 indexer 权重，直接沿用上一个 full 层的 top-k。
-            attn = self.mla(layer, h, q_lora, positions, latent[i], ctx.write_rows, slots, lens)
+            attn = self.check_finite(
+                f"layer{i}.attn",
+                self.mla(layer, h, q_lora, positions, latent[i], ctx.write_rows, slots, lens))
             h2 = self.norm(x + attn, layer.post_norm)
             x = x + attn
-            x = x + (self.dense_mlp(layer, h2) if i < c["first_k_dense_replace"]
-                     else self.moe(layer, h2))
+            x = self.check_finite(
+                f"layer{i}.mlp",
+                x + (self.dense_mlp(layer, h2) if i < c["first_k_dense_replace"]
+                     else self.moe(layer, h2)))
         if len(ctx.plan.sample_rows) == 0:
             return torch.empty((0, c["vocab_size"]), device="cuda", dtype=torch.float32)
         return self.lm_head_logits(self.norm(x[ctx.sample_rows], self.final_norm))

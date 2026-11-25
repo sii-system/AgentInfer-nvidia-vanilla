@@ -10,9 +10,11 @@ from agent_infer.runtime.engine.glm53_engine import Glm53Engine
 from agent_infer.runtime.config import load
 
 
-def trajectory(engine, prompts, depth=2):
+def trajectory(engine, prompts, depth=2, scheduler=None):
     # 走真实池与调度器：验证槽位分配、可见窗口与跨轮复用，而不是直连模型。
-    scheduler = engine.cache_pool.scheduler(engine.config)
+    # radix 缓存挂在调度器上，跨轮复用必须传入同一个调度器。
+    if scheduler is None:
+        scheduler = engine.cache_pool.scheduler(engine.config)
     for i, tokens in enumerate(prompts):
         scheduler.accept(msgpack.packb({"kind": "submit", "api": {
             "uid": f"check-{i}", "max_tokens": 4, "temperature": 0,
@@ -124,8 +126,9 @@ def check_invariants(steps, label):
 def prefix_reuse(engine, prompt):
     # 前缀命中要求请求本身超过一个块（block_tokens=64）：RadixTree 按整块匹配，
     # 且 CacheManager 把 matched 对齐到 prefix_alignment(=lcm(1,64)=64)。
-    first, _ = trajectory(engine, [prompt])
-    second, _ = trajectory(engine, [prompt])
+    scheduler = engine.cache_pool.scheduler(engine.config)
+    first, _ = trajectory(engine, [prompt], scheduler=scheduler)
+    second, _ = trajectory(engine, [prompt], scheduler=scheduler)
     return first, second
 
 

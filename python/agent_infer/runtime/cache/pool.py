@@ -60,7 +60,9 @@ class TokenMajorGmemPool(GmemPool):
                     f"{tensor.name} 的首维 {tensor.shape[0]} 必须等于 block_tokens {group.block_tokens}")
                 assert tensor.nbytes % tensor.shape[0] == 0
                 row_bytes = tensor.nbytes // tensor.shape[0]
-                raw = torch.empty(rows * row_bytes, device="cuda", dtype=torch.uint8)
+                # 用 zeros 而非 empty：未写入的槽位若被读到会变成 NaN 等垃圾值，
+                # 表现为间歇性的数值异常。零页映射不产生实际写入开销。
+                raw = torch.zeros(rows * row_bytes, device="cuda", dtype=torch.uint8)
                 self.storage.append(raw)
                 self.views[group.id, tensor.name] = raw.view(tensor.dtype).view(
                     rows, *tensor.shape[1:])
