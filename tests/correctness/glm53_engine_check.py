@@ -101,6 +101,26 @@ def generate(engine, prompt_ids, count):
     return produced[:count]
 
 
+def check_invariants(steps, label):
+    # 每个 token 的可见窗口必须落在本请求自己的槽位里，且包含当前 token
+    for step in steps:
+        for write, ks, ke in zip(step["write_rows"], step["ks"], step["ke"]):
+            window = step["pack_slots"][ks:ke]
+            assert write in window, f"{label}: 写入槽位 {write} 不在可见窗口 {ks}:{ke} 内"
+            assert len(set(window)) == len(window), f"{label}: 可见窗口含重复槽位"
+    # 多请求同批：不同请求的可见窗口不得共享槽位
+    for step in steps:
+        bounds = sorted(set(step["ks"]))
+        if len(bounds) <= 1:
+            continue
+        spans = [(bounds[i], bounds[i + 1]) for i in range(len(bounds) - 1)]
+        spans.append((bounds[-1], len(step["pack_slots"])))
+        taken = [set(step["pack_slots"][a:b]) for a, b in spans]
+        for i in range(len(taken)):
+            for j in range(i + 1, len(taken)):
+                assert not (taken[i] & taken[j]), f"{label}: 不同请求的可见历史出现槽位重叠"
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", default="configs/glm53-runtime.yaml")
@@ -135,28 +155,20 @@ def main():
     if rank == 0:
         print(f"轮次数 {len(steps)}，结束请求数 {len(finals)}")
     assert len(finals) >= 1, "没有任何请求正常结束"
+    check_invariants(steps, "首轮")
 
-    # 每个 token 的可见窗口必须落在本请求自己的槽位里，且包含当前 token
-    for step in steps:
-        for write, ks, ke in zip(step["write_rows"], step["ks"], step["ke"]):
-            window = step["pack_slots"][ks:ke]
-            assert write in window, f"写入槽位 {write} 不在可见窗口 {ks}:{ke} 内"
-            assert len(set(window)) == len(window), "可见窗口含重复槽位"
-
-    # 多请求同批：不同请求的可见窗口不得共享槽位
-    for step in steps:
-        if len(set(step["ks"])) <= 1:
-            continue
-        bounds = sorted(set(step["ks"]))
-        spans = [(bounds[i], bounds[i + 1]) for i in range(len(bounds) - 1)]
-        spans.append((bounds[-1], len(step["pack_slots"])))
-        seen_slots = [set(step["pack_slots"][a:b]) for a, b in spans]
-        for i in range(len(seen_slots)):
-            for j in range(i + 1, len(seen_slots)):
-                assert not (seen_slots[i] & seen_slots[j]), "不同请求的可见历史出现槽位重叠"
+    # 第二轮提交同样前缀：验证复用路径上的槽位与可见窗口不变式。
+    # 注意：当前调度器不保留已结束请求的前缀（首批行数等于 prompt 全长），
+    # 因此这里验证的是"第二轮重算"路径，前缀命中路径尚未覆盖。
+    again, finals2 = trajectory(engine, [[100, 200, 300], [400, 500, 600, 700]])
+    assert all(step["logits_finite"] for step in again), "复用轮出现非有限 logits"
+    assert len(finals2) >= 1, "复用轮没有请求正常结束"
+    check_invariants(again, "复用轮")
+    if rank == 0:
+        print(f"复用轮次 {len(again)}，首批行数 {again[0]['rows'] if again else 0}")
 
     if rank == 0:
-        print(f"轮次数: {len(steps)}，槽位总量: {len(engine.latent[0])}")
+        print(f"槽位总量: {len(engine.latent[0])}")
         print("Engine 级：槽位分配 / 可见窗口 / 多请求隔离 / 正常结束 全部通过")
     dist.barrier()
     engine.close()
