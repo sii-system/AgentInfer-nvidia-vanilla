@@ -28,6 +28,7 @@ def main():
     parser.add_argument("--split", type=int, default=41)
     parser.add_argument("--prompt", default="The capital of France is")
     parser.add_argument("--boundary", default="tmp/glm53/pp-boundary")
+    parser.add_argument("--history", type=int, default=0, help="缓存长度，0 表示按 prompt 长度")
     args = parser.parse_args()
 
     dist.init_process_group("nccl")
@@ -53,10 +54,12 @@ def main():
     tokenizer = Tokenizer.from_file(config["tokenizer"] + "/tokenizer.json")
     prompt_ids = tokenizer.encode(args.prompt).ids
     rows = len(prompt_ids)
+    # 缓存长度单独可调：用于判断它与 socket 版的数值差异是否相关。
+    span = rows if args.history <= 0 else args.history
     positions = torch.arange(rows, device="cuda", dtype=torch.int64)
     ctx = SimpleNamespace(
         positions=positions, write_rows=positions.clone(),
-        pack_slots=torch.arange(rows, device="cuda", dtype=torch.int32),
+        pack_slots=torch.arange(span, device="cuda", dtype=torch.int32),
         ks=torch.zeros(rows, device="cuda", dtype=torch.int32),
         ke=(positions + 1).to(torch.int32),
         sample_rows=torch.tensor([rows - 1], device="cuda", dtype=torch.int64),
@@ -65,11 +68,11 @@ def main():
     kinds = Glm53Model.layer_kinds(model_config)
     latent_dim = model_config["kv_lora_rank"] + model_config["qk_rope_head_dim"]
     full_count = sum(1 for kind in kinds if kind == "full")
-    latent = tuple(torch.zeros(rows, latent_dim, device="cuda", dtype=torch.bfloat16)
+    latent = tuple(torch.zeros(span, latent_dim, device="cuda", dtype=torch.bfloat16)
                    for _ in range(total_layers))
-    index_k = tuple(torch.zeros(rows, model_config["index_head_dim"], device="cuda",
+    index_k = tuple(torch.zeros(span, model_config["index_head_dim"], device="cuda",
                                 dtype=torch.float8_e4m3fn) for _ in range(full_count))
-    index_scale = tuple(torch.zeros(rows, device="cuda", dtype=torch.float32)
+    index_scale = tuple(torch.zeros(span, device="cuda", dtype=torch.float32)
                         for _ in range(full_count))
 
     boundary = pathlib.Path(args.boundary)
