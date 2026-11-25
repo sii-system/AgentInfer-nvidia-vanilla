@@ -1,5 +1,8 @@
 add_library(infer_transport STATIC transport/zmq.cpp)
 target_include_directories(infer_transport PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} ${ZMQ_INCLUDE_DIR} ${TOKENIZERS_DIR}/msgpack/include)
+if(NOT MSGPACK_USE_BOOST)
+  target_compile_definitions(infer_transport PUBLIC MSGPACK_NO_BOOST)
+endif()
 target_link_libraries(infer_transport PUBLIC ${ZMQ_LIBRARY})
 add_library(infer_cache STATIC cache/block_pool.cpp cache/radix_tree.cpp cache/cache_manager.cpp)
 target_include_directories(infer_cache PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})

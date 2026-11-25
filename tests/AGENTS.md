@@ -20,4 +20,6 @@ cmake --build build/native --target test_radix_stress
 build/native/cpp/test_radix_stress 4096 100 256 128 4 16
 ```
 
+- correctness/glm53_check.py：GLM-5.3 的真实权重校验。覆盖 FP8 块 scale 方向、kv_b_proj 的按头反量化拆分、缓存组布局、块量化线性层、MLA 吸收式注意力、DSA indexer 打分与 top-k 不变式、noaux_tc 路由与专家 FFN、完整前向编排与层间 carry；需要 GPU 与真实 checkpoint。
+
 参数依次为页数、请求数、上下文长度、共享前缀长度、在途请求数、每页 token 数。

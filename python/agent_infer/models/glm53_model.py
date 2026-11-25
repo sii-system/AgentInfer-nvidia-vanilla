@@ -222,14 +222,26 @@ class Glm53Model:
         hidden = hidden * fp8_blockwise.linear(h, *layer.up)
         return fp8_blockwise.linear(hidden, *layer.down)
 
+    def embed(self, tokens):
+        # 词表按 TP 分片，越界行先夹取再用掩码归零，保证 all_reduce 后是完整嵌入。
+        local = tokens - self.vocab_start
+        x = torch.nn.functional.embedding(local.clamp(0, self.local_vocab - 1), self.embedding)
+        return self.reduce(x * ((local >= 0) & (local < self.local_vocab)).unsqueeze(-1))
+
+    def lm_head_logits(self, normed):
+        logits = torch.mm(normed, self.lm_head.t(), out_dtype=torch.float32)
+        if self.world > 1:
+            gathered = [torch.empty_like(logits) for _ in range(self.world)]
+            torch.distributed.all_gather(gathered, logits, group=self.group)
+            logits = torch.cat(gathered, -1)
+        return logits
+
     @torch.inference_mode()
     def forward(self, tokens, ctx, latent, index_k, index_scale):
         # latent/index_k/index_scale 是按层的外部缓存视图；ctx 提供位置、写入行与可见范围。
         c = self.config
         kinds = self.layer_kinds(c)
-        local = tokens - self.vocab_start
-        x = torch.nn.functional.embedding(local.clamp(0, self.local_vocab - 1), self.embedding)
-        x = self.reduce(x * ((local >= 0) & (local < self.local_vocab)).unsqueeze(-1))
+        x = self.embed(tokens)
         positions = ctx.positions
         full, slots, lens = 0, None, None
         for i, layer in enumerate(self.layers):
@@ -248,15 +260,7 @@ class Glm53Model:
                      else self.moe(layer, h2))
         if len(ctx.plan.sample_rows) == 0:
             return torch.empty((0, c["vocab_size"]), device="cuda", dtype=torch.float32)
-        normed = self.norm(x[ctx.sample_rows], self.final_norm)
-        logits = torch.mm(normed, self.lm_head.t(), out_dtype=torch.float32)
-        if self.world > 1:
-            import torch.distributed as dist
-
-            gathered = [torch.empty_like(logits) for _ in range(self.world)]
-            dist.all_gather(gathered, logits, group=self.group)
-            logits = torch.cat(gathered, -1)
-        return logits
+        return self.lm_head_logits(self.norm(x[ctx.sample_rows], self.final_norm))
 
     def reduce(self, tensor):
         if self.world > 1:

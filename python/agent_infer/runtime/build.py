@@ -44,7 +44,14 @@ def build_rank(config, context):
     if context.rank == 0:
         controller.pending_limit(config.get("pending_limit", 2))
     replay = "trace_replay" in config
-    engine_type = TraceReplayEngine if replay else VanillaEngine
+    if config["model_config"].get("model_type") == "glm53":
+        from agent_infer.runtime.engine.glm53_engine import Glm53Engine
+
+        # GLM-5.3 的稀疏注意力与缓存布局和 vanilla 不同，没有轨迹重放的接入点。
+        assert not replay, "glm53 不支持 trace_replay"
+        engine_type = Glm53Engine
+    else:
+        engine_type = TraceReplayEngine if replay else VanillaEngine
     engine = engine_type(config, context.rank, context.world_size, context.groups["tp"])
     scheduler = engine.cache_pool.scheduler(config)
     accept = partial(engine.replay.accept, scheduler) if replay and context.rank == 0 else None

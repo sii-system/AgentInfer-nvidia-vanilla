@@ -12,4 +12,6 @@
 
 使用 device cache 时 Engine 持有权重租约。关闭顺序为等待推理流、销毁 CUDA Graph、释放模型 Tensor、关闭 IPC 映射并归还租约。
 
+[glm53_engine.py](glm53_engine.py) 提供 Glm53Engine：绑定 latent 与 index-K 的按槽位二维视图，把稀疏索引从历史位置回映到物理槽位，并在模型前向之外负责采样提交与逐轮事件；GLM-5.3 暂不支持 decode CUDA graph 与轨迹重放。
+
 组件接入见 [扩展指南](../../../../docs/extending.md)，CPU 与 GPU 的边界见 [运行时说明](../../../../docs/runtime.md)。
