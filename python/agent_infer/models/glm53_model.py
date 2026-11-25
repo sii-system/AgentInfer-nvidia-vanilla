@@ -217,6 +217,26 @@ class Glm53Model:
                 setattr(self.layers[int(index)], name, value)
         for (index, base), parts in pairs.items():
             setattr(self.layers[index], base, (parts["w"], parts["s"]))
+        # MTP 层不进 self.layers（否则主前向会跑到它），单独按层号 78 登记，
+        # forward_layers 通过 extra_layers 解析到它。
+        self.mtp_layer = None
+        self.extra_layers = {}
+        mtp_pairs = {}
+        for key, value in weights.items():
+            if not key.startswith("mtp."):
+                continue
+            name = key.split(".", 1)[1]
+            if name.endswith(".w") or name.endswith(".s"):
+                base, kind = name.rsplit(".", 1)
+                mtp_pairs.setdefault(base, {})[kind] = value
+            else:
+                if self.mtp_layer is None:
+                    self.mtp_layer = SimpleNamespace()
+                setattr(self.mtp_layer, name, value)
+        if self.mtp_layer is not None:
+            for base, parts in mtp_pairs.items():
+                setattr(self.mtp_layer, base, (parts["w"], parts["s"]))
+            self.extra_layers[self.config["num_hidden_layers"]] = self.mtp_layer
 
     @staticmethod
     def cache_groups(config, world):
@@ -232,6 +252,14 @@ class Glm53Model:
                     for i, kind in enumerate(kinds) if kind == "full"]
         tensors += [CacheTensorSpec(f"{i}.index_scale", (page,), torch.float32)
                     for i, kind in enumerate(kinds) if kind == "full"]
+        if model.get("mtp_layers", 0) > 0:
+            # MTP 层自带独立 indexer，需要自己的一份 latent 与 index-K/scale。
+            index = model["num_hidden_layers"]
+            tensors.append(CacheTensorSpec(f"{index}.latent", (page, latent_dim),
+                                           torch.bfloat16))
+            tensors.append(CacheTensorSpec(f"{index}.index_k", (page, index_dim),
+                                           torch.float8_e4m3fn))
+            tensors.append(CacheTensorSpec(f"{index}.index_scale", (page,), torch.float32))
         return (CacheGroupSpec(0, "glm53", page, tuple(tensors)),)
 
     def moe(self, layer, x):
@@ -318,8 +346,9 @@ class Glm53Model:
         positions = ctx.positions
         visible = (ctx.ks, ctx.ke)
         slots, lens, full = carry
+        extra = getattr(self, "extra_layers", None) or {}
         for i in range(start, end):
-            layer = self.layers[i]
+            layer = extra.get(i) or self.layers[i]
             h = self.check_finite(f"layer{i}.input_norm", self.norm(x, layer.input_norm))
             q_lora = self.q_lora_of(layer, h)
             if kinds[i] == "full":
@@ -372,6 +401,20 @@ class Glm53Model:
         return flashinfer.rmsnorm(x, weight, self.config["rms_norm_eps"])
 
     @staticmethod
+    @torch.inference_mode()
+    def mtp_forward(self, x_last, next_ids, ctx, latent, index_k, index_scale, carry):
+        """MTP 草稿：把主模型最后一层 hidden 与下一 token 的嵌入拼接投影后，
+        再过一遍与主层同构的层体，最后用共享 embedding 算 logits。"""
+        assert self.mtp_layer is not None, "未加载 MTP 层"
+        e = self.embed(next_ids)
+        joined = torch.cat([self.norm(x_last, self.mtp_layer.enorm),
+                            self.norm(e, self.mtp_layer.hnorm)], dim=-1)
+        # eh_proj 是 BF16（非块量化），直接矩阵乘。
+        h = torch.mm(joined, self.mtp_layer.eh_proj.t(), out_dtype=torch.bfloat16)
+        index = self.config["num_hidden_layers"]
+        h, _ = self.forward_layers(h, ctx, latent, index_k, index_scale, index, index + 1, carry)
+        return self.lm_head_logits(self.norm(h[ctx.sample_rows], self.mtp_layer.shared_head_norm))
+
     def merge_dcp(parts):
         """合并 DCP 各 rank 的部分注意力结果。
 
