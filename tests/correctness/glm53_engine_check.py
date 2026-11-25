@@ -74,10 +74,39 @@ def synthetic_engine(config, rank, world, group):
     return SyntheticEngine(config, rank, world, group)
 
 
+def generate(engine, prompt_ids, count):
+    # 单请求 greedy 续写：走完整 Engine 路径，用于与裸张量缓存路径的输出对照。
+    scheduler = engine.cache_pool.scheduler(engine.config)
+    scheduler.accept(msgpack.packb({"kind": "submit", "api": {
+        "uid": "gen", "max_tokens": count, "temperature": 0,
+        "ignore_eos": True, "profile": False}, "tokens": list(prompt_ids)}))
+    pending, produced = deque(), []
+    while scheduler.active or pending:
+        plan = scheduler.next()
+        ctx = engine.forward(plan) if plan.slots else None
+        if ctx is not None:
+            engine.sample(ctx)
+            pending.append(ctx)
+        if pending and (len(pending) >= 2 or ctx is None):
+            old = pending.popleft()
+            tokens = engine.wait_result(old)
+            produced.extend(tokens)
+            scheduler.finish(old.plan, tokens)
+    while pending:
+        old = pending.popleft()
+        tokens = engine.wait_result(old)
+        produced.extend(tokens)
+        scheduler.finish(old.plan, tokens)
+    scheduler.drain()
+    return produced[:count]
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", default="configs/glm53-runtime.yaml")
     parser.add_argument("--synthetic", action="store_true")
+    parser.add_argument("--prompt", default="")
+    parser.add_argument("--tokens", type=int, default=16)
     args = parser.parse_args()
     dist.init_process_group("nccl")
     rank, world = dist.get_rank(), dist.get_world_size()
@@ -85,6 +114,21 @@ def main():
     config = load(args.config)
     engine = (synthetic_engine(config, rank, world, dist.group.WORLD) if args.synthetic
               else Glm53Engine(config, rank, world, dist.group.WORLD))
+
+    if args.prompt:
+        from tokenizers import Tokenizer
+
+        tokenizer = Tokenizer.from_file(config["tokenizer"] + "/tokenizer.json")
+        prompt_ids = tokenizer.encode(args.prompt).ids
+        produced = generate(engine, prompt_ids, args.tokens)
+        if rank == 0:
+            print("输入:", args.prompt)
+            print("续写:", tokenizer.decode(produced))
+            print("token:", produced)
+        dist.barrier()
+        engine.close()
+        dist.destroy_process_group()
+        return
 
     steps, finals = trajectory(engine, [[100, 200, 300], [400, 500, 600, 700]])
     assert all(step["logits_finite"] for step in steps), "前向出现非有限 logits"
