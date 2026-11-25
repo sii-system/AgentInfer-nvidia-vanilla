@@ -124,7 +124,13 @@ class Glm53Model:
                         shared_up=fp8(prefix + "mlp.shared_experts.up_proj", 0, rank * moe_width, moe_width),
                         shared_down=fp8(prefix + "mlp.shared_experts.down_proj", 1, rank * moe_width, moe_width),
                     )
-                weights.update((f"{i}.{name}", tensor) for name, tensor in entry.items())
+                # 权重字典必须是扁平的纯张量：device weight cache 逐项读 .shape
+                # 并打包成 IPC allocation，元组形式无法打包。
+                for name, value in entry.items():
+                    if isinstance(value, tuple):
+                        weights[f"{i}.{name}.w"], weights[f"{i}.{name}.s"] = value
+                    else:
+                        weights[f"{i}.{name}"] = value
                 assert len(entry) >= 9, f"层 {i} 权重项过少"
         return weights
 
@@ -162,11 +168,19 @@ class Glm53Model:
         self.lm_head = weights["lm_head"]
         self.final_norm = weights["final_norm"]
         self.layers = [SimpleNamespace() for _ in range(self.config["num_hidden_layers"])]
+        # 扁平命名里 .w/.s 成对出现，装配时还原成 (权重, 块 scale) 元组。
+        pairs = {}
         for key, value in weights.items():
-            if "." not in key:
+            if "." not in key or not key.split(".", 1)[0].isdigit():
                 continue
             index, name = key.split(".", 1)
-            setattr(self.layers[int(index)], name, value)
+            if name.endswith(".w") or name.endswith(".s"):
+                base, kind = name.rsplit(".", 1)
+                pairs.setdefault((int(index), base), {})[kind] = value
+            else:
+                setattr(self.layers[int(index)], name, value)
+        for (index, base), parts in pairs.items():
+            setattr(self.layers[index], base, (parts["w"], parts["s"]))
 
     @staticmethod
     def cache_groups(config, world):

@@ -65,35 +65,42 @@ def check_reduced_load(config, world):
     layers = 4
     small = reduced(config, layers)
     weights = Glm53Model.load_weights(small, rank=0, world=world)
+    # device weight cache 只能打包纯张量，因此权重字典必须是扁平命名。
+    assert all(torch.is_tensor(value) for value in weights.values()), "权重字典含非张量项"
+    model = Glm53Model.__new__(Glm53Model)
+    model.config, model.world = small, world
+    model.bind_weights(weights)
     heads = config["num_attention_heads"] // world
     for i in range(layers):
-        layer = {key.split(".", 1)[1]: value for key, value in weights.items() if key.startswith(f"{i}.")}
-        assert layer["q_b"][0].shape == (heads * config["qk_head_dim"], config["q_lora_rank"])
-        assert layer["w_kc"].shape == (heads, config["qk_nope_head_dim"], config["kv_lora_rank"])
-        assert layer["w_vc"].shape == (heads, config["kv_lora_rank"], config["v_head_dim"])
-        assert layer["o"][0].shape == (config["hidden_size"], heads * config["v_head_dim"])
+        layer = model.layers[i]
+        assert layer.q_b[0].shape == (heads * config["qk_head_dim"], config["q_lora_rank"])
+        assert layer.w_kc.shape == (heads, config["qk_nope_head_dim"], config["kv_lora_rank"])
+        assert layer.w_vc.shape == (heads, config["kv_lora_rank"], config["v_head_dim"])
+        assert layer.o[0].shape == (config["hidden_size"], heads * config["v_head_dim"])
         if i < config["first_k_dense_replace"]:
-            assert "gate" in layer and "moe_gate" not in layer
-            assert layer["gate"][0].shape == (config["intermediate_size"] // world, config["hidden_size"])
+            assert hasattr(layer, "gate") and not hasattr(layer, "moe_gate")
+            assert layer.gate[0].shape == (config["intermediate_size"] // world,
+                                           config["hidden_size"])
         else:
-            assert "moe_gate" in layer and "gate" not in layer
-            assert layer["moe_gate"].dtype == torch.bfloat16
-            assert layer["moe_bias"].dtype == torch.float32
-            gate_up, gate_up_scale = layer["moe_gate_up"]
+            assert hasattr(layer, "moe_gate") and not hasattr(layer, "gate")
+            assert layer.moe_gate.dtype == torch.bfloat16
+            assert layer.moe_bias.dtype == torch.float32
+            gate_up, gate_up_scale = layer.moe_gate_up
             assert gate_up.shape == (config["n_routed_experts"],
-                                     2 * config["moe_intermediate_size"] // world, config["hidden_size"])
+                                     2 * config["moe_intermediate_size"] // world,
+                                     config["hidden_size"])
             assert gate_up_scale.shape == (config["n_routed_experts"],
                                            2 * config["moe_intermediate_size"] // world // BLOCK,
                                            config["hidden_size"] // BLOCK)
-            assert layer["shared_down"][0].shape == (config["hidden_size"],
-                                                     config["moe_intermediate_size"] // world)
-        # indexer 权重只在 full 层存在，hidden 层复用前一层的 top-k
-        assert ("index_wk" in layer) == (config["indexer_types"][i] == "full")
-        if "index_wk" in layer:
-            assert layer["index_wk"][0].shape == (config["index_head_dim"], config["hidden_size"])
-            assert layer["index_wq_b"][0].shape == (config["index_n_heads"] * config["index_head_dim"],
-                                                    config["q_lora_rank"])
-            assert layer["index_k_norm_bias"].shape == (config["index_head_dim"],)
+            assert layer.shared_down[0].shape == (config["hidden_size"],
+                                                  config["moe_intermediate_size"] // world)
+        # indexer 权重只在 full 层存在，shared 层复用前一层的 top-k
+        assert hasattr(layer, "index_wk") == (config["indexer_types"][i] == "full")
+        if hasattr(layer, "index_wk"):
+            assert layer.index_wk[0].shape == (config["index_head_dim"], config["hidden_size"])
+            assert layer.index_wq_b[0].shape == (config["index_n_heads"] * config["index_head_dim"],
+                                                 config["q_lora_rank"])
+            assert layer.index_k_norm_bias.shape == (config["index_head_dim"],)
 
 
 def check_cache_groups(config, world):
