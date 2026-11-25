@@ -24,6 +24,9 @@ def trajectory(engine, prompts, depth=2, scheduler=None):
         plan = scheduler.next()
         ctx = engine.forward(plan) if plan.slots else None
         if ctx is not None:
+            # forward 只把计算排到 engine.stream 上；读结果前必须与该流对齐，
+            # 否则默认流会读到尚未算完的缓冲区（表现为间歇性的非有限值）。
+            torch.cuda.current_stream().wait_stream(engine.stream)
             seen.append({
                 "rows": len(plan.tokens),
                 "write_rows": ctx.write_rows.tolist(),
