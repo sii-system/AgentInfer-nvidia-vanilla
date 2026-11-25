@@ -287,7 +287,11 @@ class Glm53Model:
             tensors.append(CacheTensorSpec(f"{index}.index_k", (page, index_dim),
                                            torch.float8_e4m3fn))
             tensors.append(CacheTensorSpec(f"{index}.index_scale", (page,), torch.float32))
-        return (CacheGroupSpec(0, "glm53", page, tuple(tensors)),)
+        # fill_visible 用 ctx.ke = ks + positions + 1 定位可见窗口，这等价于假设
+        # 每页表都从逻辑位置 0 开始（C++ 的 CacheGroup::write 会减 first_block）。
+        # 只有 full 策略满足该前提；窗口策略会让可见窗口静默多看已滑出的槽位，
+        # 因此这里显式断言，避免将来切换策略时静默出错。
+        return (CacheGroupSpec(0, "glm53", page, tuple(tensors), policy="full"),)
 
     def moe(self, layer, x):
         # noaux_tc 路由：bias 只参与选择，权重取不带 bias 的 sigmoid 分。
