@@ -160,6 +160,14 @@ def main():
         else:
             if rank == 0:
                 payload = recv_obj(link)
+                # 与 stage0 落盘的同一份数据逐张量比对，判定 socket 反序列化是否失真。
+                if step == 0:
+                    dumped = torch.load("tmp/glm53/pp-boundary/stage0.pt",
+                                        map_location="cpu", weights_only=False)
+                    for name in ("hidden", "slots", "lens", "ordinal"):
+                        assert torch.equal(payload[name], dumped[name]), (
+                            f"socket 收到的 {name} 与落盘内容不一致")
+                    print("socket payload 与落盘内容逐张量一致", flush=True)
                 x = payload["hidden"].to("cuda")
                 slots = payload["slots"].to("cuda")
                 lens = payload["lens"].to("cuda")
