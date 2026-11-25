@@ -58,10 +58,9 @@ class TokenMajorGmemPool(GmemPool):
                 # 行数与行字节必须同源，否则 arena 大小与视图会静默错位。
                 assert tensor.shape[0] == group.block_tokens, (
                     f"{tensor.name} 的首维 {tensor.shape[0]} 必须等于 block_tokens {group.block_tokens}")
-                # 行字节由 nbytes // shape[0] 推出，要求 spec 的首维恰是每块的
-                # token 数（否则 arena 大小与视图会静默错位）。这里只能校验声明，
-                # 真实张量的连续性由 allocate 自己新建保证。
-                assert len(tensor.shape) >= 1
+                # 上面的首维校验已经保证视图与 arena 同源（row_bytes 由
+                # prod(shape[1:]) 推出，视图 numel 必等于 arena numel），
+                # 这一层不再重复断言。
                 row_bytes = tensor.nbytes // tensor.shape[0]
                 # 用 zeros 而非 empty：未写入的槽位若被读到会变成 NaN 等垃圾值，
                 # 表现为间歇性的数值异常。零页映射不产生实际写入开销。

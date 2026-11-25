@@ -53,7 +53,7 @@ class Glm53Model:
 
     @staticmethod
     def load_weights(c, rank, world, start_layer=0, end_layer=None, loader=None,
-                     skip_shared=False):
+                     skip_shared=False, include_mtp=True):
         hidden = c["hidden_size"]
         heads = c["num_attention_heads"] // world
         qk = c["qk_nope_head_dim"]
@@ -161,9 +161,11 @@ class Glm53Model:
             # 完整加载时顺带取 MTP 层，与主层共用同一个加载会话。
             # __init__ 会把 end_layer 传成 num_hidden_layers（不是 None），
             # 因此这里按"覆盖全部主层"判定，而不是判 None。
-            covers_all = start_layer == 0 and (end_layer is None
-                                               or end_layer >= c["num_hidden_layers"])
-            if c.get("mtp_layers", 0) > 0 and covers_all:
+            # PP 下只有尾段需要 MTP（它持有 lm_head/final_norm），因此只要求该段
+            # 覆盖到最后一层。是否能递归加载由显式参数控制：MTP 子调用自己会传
+            # include_mtp=False，否则尾段条件对子调用同样成立而无限递归。
+            covers_tail = end_layer is None or end_layer >= c["num_hidden_layers"]
+            if include_mtp and c.get("mtp_layers", 0) > 0 and covers_tail:
                 weights |= Glm53Model.load_mtp_weights(loader, c, rank, world)
         return weights
 
@@ -175,7 +177,7 @@ class Glm53Model:
         index = c["num_hidden_layers"]
         prefix = f"model.layers.{index}."
         inner = Glm53Model.load_weights(c, rank, world, index, index + 1, loader=loader,
-                                        skip_shared=True)
+                                        skip_shared=True, include_mtp=False)
         weights = {f"mtp.{key.split('.', 1)[1]}": value
                    for key, value in inner.items() if key.startswith(f"{index}.")}
         assert weights, "MTP 层权重为空"
@@ -224,6 +226,8 @@ class Glm53Model:
         return torch.stack(down).contiguous(), torch.stack(scale).contiguous()
 
     def bind_weights(self, weights):
+        missing = {"embedding", "lm_head", "final_norm"} - set(weights)
+        assert not missing, f"权重缺 {missing}；skip_shared=True 的字典不能用于装配"
         self.embedding = weights["embedding"]
         self.lm_head = weights["lm_head"]
         self.final_norm = weights["final_norm"]
@@ -261,8 +265,9 @@ class Glm53Model:
             for base, parts in mtp_pairs.items():
                 assert set(parts) == {"w", "s"}, f"MTP 权重 {base} 缺少块 scale 配对"
                 setattr(self.mtp_layer, base, (parts["w"], parts["s"]))
-            # 配置声明了 MTP 却没装配出来时立刻失败，而不是等到前向。
-            assert self.mtp_layer is not None, "mtp_layers>0 但未装配出 MTP 层"
+        # 配置声明了 MTP 却没装配出来时立刻失败，而不是等到前向。
+        if self.config.get("mtp_layers", 0) > 0 and self.mtp_layer is None:
+            raise AssertionError("mtp_layers>0 但未装配出 MTP 层")
             self.extra_layers[self.config["num_hidden_layers"]] = self.mtp_layer
 
     @staticmethod
@@ -471,9 +476,15 @@ class Glm53Model:
         global_lse = torch.logsumexp(lses, dim=0)
         # 与 SGLang 的 cp_lse_ag_out_rs 一致：某行全部 part 都是 -inf 时
         # exp(-inf - -inf) = nan，必须清洗，否则 nan 会进入残差流。
+        # +inf 或 NaN 的 LSE 表示某个 part 算坏了，此时任何合并都无意义；
+        # 直接失败而不是把整行静默清成 0（后者会被误当成"该行没有可见 token"）。
+        assert not bool(torch.isnan(global_lse).any()), "DCP part 返回了 NaN 的 LSE"
+        assert not bool(torch.isposinf(global_lse).any()), "DCP part 返回了 +inf 的 LSE"
         scale = torch.nan_to_num(torch.exp(lses - global_lse), nan=0.0, posinf=0.0, neginf=0.0)
-        merged = sum(torch.nan_to_num(out.float()) * weight.unsqueeze(-1)
-                     for (out, _), weight in zip(parts, scale))
+        # out 里的 ±inf 显式清零；默认 nan_to_num 会把它变成 ±3.4e38 这样的巨大
+        # 有限值塞回残差流，既不清零也不报错。
+        merged = sum(torch.nan_to_num(out.float(), posinf=0.0, neginf=0.0)
+                     * weight.unsqueeze(-1) for (out, _), weight in zip(parts, scale))
         return merged.to(parts[0][0].dtype)
 
     def rope(self, q, k, positions):
