@@ -405,15 +405,16 @@ def reduced_full_config():
         "qk_rope_head_dim": 64, "qk_head_dim": 256, "v_head_dim": 256,
         "index_n_heads": 32, "index_head_dim": 128, "index_topk": 64,
         "indexer_types": ["full", "full", "full", "shared"],
-        "moe_intermediate_size": 256, "n_routed_experts": 8, "num_experts_per_tok": 2,
-        "first_k_dense_replace": 3, "intermediate_size": 256, "vocab_size": 1024,
+        "moe_intermediate_size": 1024, "n_routed_experts": 8, "num_experts_per_tok": 2,
+        "first_k_dense_replace": 3, "intermediate_size": 1024, "vocab_size": 1024,
         "routed_scaling_factor": 2.5, "norm_topk_prob": True,
         "scoring_func": "sigmoid", "topk_method": "noaux_tc", "n_group": 1, "topk_group": 1,
         "rms_norm_eps": 1e-5, "rope_theta": 8000000, "tie_word_embeddings": False,
     }
 
 
-def build_full_layer(cfg, index, device="cuda"):
+def build_full_layer(cfg, index, world=1, device="cuda"):
+    # world>1 时按 TP 切分注意力头数与中间维，使合成权重与模型期望的本地形状一致。
     tok = torch.bfloat16
 
     def quant(n, k):
@@ -422,17 +423,20 @@ def build_full_layer(cfg, index, device="cuda"):
     def plain(n):
         return torch.randn(n, device=device, dtype=tok) * 0.1 + 1.0
 
-    hidden, heads = cfg["hidden_size"], cfg["num_attention_heads"]
+    hidden = cfg["hidden_size"]
+    heads = cfg["num_attention_heads"] // world
     kv_lora, rope = cfg["kv_lora_rank"], cfg["qk_rope_head_dim"]
-    width = cfg["moe_intermediate_size"]
+    v_dim = cfg["v_head_dim"]
+    width = cfg["moe_intermediate_size"] // world
+    dense_width = cfg["intermediate_size"] // world
     layer = SimpleNamespace(
         input_norm=plain(hidden), post_norm=plain(hidden),
         q_a=quant(cfg["q_lora_rank"], hidden), q_a_norm=plain(cfg["q_lora_rank"]),
         q_b=quant(heads * (cfg["qk_nope_head_dim"] + rope), cfg["q_lora_rank"]),
         kv_a=quant(kv_lora + rope, hidden), kv_a_norm=plain(kv_lora),
         w_kc=torch.randn(heads, cfg["qk_nope_head_dim"], kv_lora, device=device, dtype=tok) * 0.05,
-        w_vc=torch.randn(heads, kv_lora, cfg["v_head_dim"], device=device, dtype=tok) * 0.05,
-        o=quant(hidden, heads * cfg["v_head_dim"]),
+        w_vc=torch.randn(heads, kv_lora, v_dim, device=device, dtype=tok) * 0.05,
+        o=quant(hidden, heads * v_dim),
     )
     if cfg["indexer_types"][index] == "full":
         layer.index_wk = quant(cfg["index_head_dim"], hidden)
@@ -441,11 +445,11 @@ def build_full_layer(cfg, index, device="cuda"):
         layer.index_k_norm = plain(cfg["index_head_dim"])
         layer.index_k_norm_bias = torch.randn(cfg["index_head_dim"], device=device, dtype=tok) * 0.01
     if index < cfg["first_k_dense_replace"]:
-        layer.gate = quant(cfg["intermediate_size"], hidden)
-        layer.up = quant(cfg["intermediate_size"], hidden)
-        layer.down = quant(hidden, cfg["intermediate_size"])
+        layer.gate = quant(dense_width, hidden)
+        layer.up = quant(dense_width, hidden)
+        layer.down = quant(hidden, dense_width)
     else:
-        moe_layer = build_moe_layer(cfg, 1)
+        moe_layer = build_moe_layer(cfg, world, device=device)
         for name in ("moe_gate", "moe_bias", "moe_gate_up", "moe_down",
                      "shared_gate", "shared_up", "shared_down"):
             setattr(layer, name, getattr(moe_layer, name))

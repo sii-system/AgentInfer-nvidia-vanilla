@@ -389,7 +389,7 @@ class Glm53Model:
         c = self.config
         q = fp8_blockwise.linear(q_lora, *layer.q_b).view(-1, heads, qk_nope + rope_dim)
         kv_a = fp8_blockwise.linear(x_norm, *layer.kv_a)
-        kv_lora = self.norm(kv_a[:, :c["kv_lora_rank"]], layer.kv_a_norm)
+        kv_lora = self.norm(kv_a[:, :c["kv_lora_rank"]].contiguous(), layer.kv_a_norm)
         k_pe = kv_a[:, c["kv_lora_rank"]:].unsqueeze(1)
         q_pe = q[..., qk_nope:].contiguous()
         q_pe, k_pe = self.rope(q_pe, k_pe, positions)

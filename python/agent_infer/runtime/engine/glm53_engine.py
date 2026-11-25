@@ -30,7 +30,7 @@ class Glm53Engine(Engine):
                 self.model = self.model_type(model_config, rank, world, group,
                                              weights=self.weight_lease.weights)
             else:
-                self.model = self.model_type(model_config, rank, world, group)
+                self.model = self.build_model(model_config, rank, world, group)
             self.cache_groups = self.model_type.cache_groups(config, world)
             self.cache_pool = build_pool(config, self.cache_groups)
             self.cache_pool.allocate()
@@ -38,6 +38,10 @@ class Glm53Engine(Engine):
             self.last_sampled_tokens = torch.zeros(config["max_requests"], device="cuda",
                                                    dtype=torch.int64)
         self.stream.synchronize()
+
+    def build_model(self, model_config, rank, world, group):
+        # 单独成方法，便于用合成权重替换真实 checkpoint 做快速验证。
+        return self.model_type(model_config, rank, world, group)
 
     def bind_cache(self):
         model = self.config["model_config"]

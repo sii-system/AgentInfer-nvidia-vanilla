@@ -42,15 +42,49 @@ def trajectory(engine, prompts, depth=2):
     return seen, [msgpack.unpackb(payload, raw=False) for payload in scheduler.drain()]
 
 
+def synthetic_engine(config, rank, world, group):
+    # 用 4 层合成权重替换真实 checkpoint：注意力维度保持真实值（MLA 核按 512 宽编译），
+    # 只缩层数与专家数，使调试周期从分钟级降到秒级。
+    import sys
+    from pathlib import Path
+
+    sys.path.insert(0, str(Path(__file__).parent))
+    from glm53_check import build_full_layer, reduced_full_config
+
+    model_config = dict(config["model_config"]) | reduced_full_config()
+    config = dict(config) | {"model_config": model_config}
+
+    class SyntheticEngine(Glm53Engine):
+        def build_model(self, model_config, rank, world, group):
+            model = Glm53Model.__new__(Glm53Model)
+            model.config, model.rank, model.world, model.group = model_config, rank, world, group
+            model.heads = model_config["num_attention_heads"] // world
+            model.local_vocab = model_config["vocab_size"] // world
+            model.vocab_start = rank * model.local_vocab
+            torch.manual_seed(43)
+            model.embedding = torch.randn(model_config["vocab_size"], model_config["hidden_size"],
+                                          device="cuda", dtype=torch.bfloat16) * 0.05
+            model.lm_head = model.embedding
+            model.final_norm = torch.randn(model_config["hidden_size"], device="cuda",
+                                           dtype=torch.bfloat16) * 0.1 + 1.0
+            model.layers = [build_full_layer(model_config, i, world)
+                            for i in range(model_config["num_hidden_layers"])]
+            return model
+
+    return SyntheticEngine(config, rank, world, group)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", default="configs/glm53-runtime.yaml")
+    parser.add_argument("--synthetic", action="store_true")
     args = parser.parse_args()
     dist.init_process_group("nccl")
     rank, world = dist.get_rank(), dist.get_world_size()
     torch.cuda.set_device(rank)
     config = load(args.config)
-    engine = Glm53Engine(config, rank, world, dist.group.WORLD)
+    engine = (synthetic_engine(config, rank, world, dist.group.WORLD) if args.synthetic
+              else Glm53Engine(config, rank, world, dist.group.WORLD))
 
     steps, finals = trajectory(engine, [[100, 200, 300], [400, 500, 600, 700]])
     assert all(step["logits_finite"] for step in steps), "前向出现非有限 logits"
