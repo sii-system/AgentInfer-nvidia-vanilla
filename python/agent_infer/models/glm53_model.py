@@ -357,8 +357,12 @@ class Glm53Model:
         lengths = (visible[1] - visible[0]).clamp(min=0, max=k)
         # 候选列宽取最大 ke，不能用输出宽度截断，否则超出 k 的历史永远进不了候选。
         take = int(visible[1].max().item())
+        # 掩码窗口必须与长度判据完全一致：两者都用 clamp 后的 lengths。
+        # 若掩码按未 clamp 的 ke 放行，可见列会比可输出槽位多出一列，
+        # 该列可能被选中再被置 -1，于是有效前缀中间出现 -1。
+        row_end = visible[0] + lengths
         positions = torch.arange(take, device=logits.device).unsqueeze(0)
-        invalid = (positions < visible[0].unsqueeze(1)) | (positions >= visible[1].unsqueeze(1))
+        invalid = (positions < visible[0].unsqueeze(1)) | (positions >= row_end.unsqueeze(1))
         masked = logits[:, :take].clone().masked_fill_(invalid, float("-inf"))
         width = min(k, int(lengths.max().item()))
         if width == 0:
@@ -366,10 +370,7 @@ class Glm53Model:
         # 解码阶段只取可见前缀，切片本身不连续，topk 核要求连续输入。
         assert take <= columns, f"可见窗口 {take} 超出紧凑缓冲 {columns}"
         _, picked = flashinfer.top_k(masked.contiguous(), width, sorted=True)
-        # 结构判据：有效列恰为 [ks, ks + lengths)，与分数是否有限无关；
-        # 用 isinf 会被 NaN（排序时视为最大）与 +inf 同时骗过。
-        limit = visible[0].unsqueeze(1) + lengths.unsqueeze(1)
-        picked = picked.to(torch.int32).masked_fill(picked >= limit, -1)
+        picked = picked.to(torch.int32).masked_fill(picked >= row_end.unsqueeze(1), -1)
         topk_slots[:, :width] = picked
         return topk_slots, lengths
 
