@@ -566,7 +566,8 @@ class Glm53Model:
         q_abs = torch.einsum("thd,hdk->thk", q[..., :qk_nope].to(torch.float32),
                              layer.w_kc.to(torch.float32)).to(torch.bfloat16)
         if slot_range is not None:
-            # DCP：本 rank 只对本区间的槽位做注意力，返回部分结果与 LSE 供跨 rank 合并。
+            # DCP：本 rank 只对本区间的槽位做注意力，返回 (部分输出, LSE) 供跨 rank
+            # 合并。调用方必须与其他 part 一起走 merge_dcp，不能直接当张量用。
             lo, hi = slot_range
             own = (slot_indices >= lo) & (slot_indices < hi)
             order = torch.argsort(~own, dim=1, stable=True)

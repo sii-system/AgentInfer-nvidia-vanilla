@@ -52,11 +52,17 @@ class Glm53Engine(Engine):
         # 只有 token-major 池的视图是 [槽位数, 维度]；其它布局下槽位与行号不一致。
         assert isinstance(self.cache_pool, TokenMajorGmemPool), "GLM-5.3 需要 token_major 缓存池"
         # 槽位即行号，无需再做页内换算。
-        self.latent = tuple(self.cache_pool.view(0, f"{i}.latent") for i in range(layers))
-        self.index_k = tuple(self.cache_pool.view(0, f"{i}.index_k")
-                             for i, kind in enumerate(kinds) if kind == "full")
+        # MTP 层（层号 = num_hidden_layers）自带独立 indexer，在缓存组里多占一份
+        # latent 与 index-K/scale，必须一起绑定，否则 MTP 会去读写主层 0 的缓存。
+        mtp = 1 if model.get("mtp_layers", 0) > 0 else 0
+        self.latent = tuple(self.cache_pool.view(0, f"{i}.latent")
+                            for i in range(layers + mtp))
+        full_entries = [i for i, kind in enumerate(kinds) if kind == "full"]
+        if mtp:
+            full_entries.append(layers)
+        self.index_k = tuple(self.cache_pool.view(0, f"{i}.index_k") for i in full_entries)
         self.index_scale = tuple(self.cache_pool.view(0, f"{i}.index_scale")
-                                 for i, kind in enumerate(kinds) if kind == "full")
+                                 for i in full_entries)
 
     @staticmethod
     def _as_list(values):
