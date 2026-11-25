@@ -333,6 +333,47 @@ def check_indexer(config, world):
         assert (slots[t, count:] == -1).all(), "越界项必须填 -1 且集中在尾部"
 
 
+def check_dcp_merge():
+    # DCP 把序列切成两段各自做稀疏 MLA，再按 LSE 合并；结果应与整体计算一致。
+    # 合并本身走 Glm53Model.merge_dcp，保证脚本与模型用的是同一份公式。
+    import flashinfer
+
+    heads, dim_ckv, dim_kpe, rows, total = 8, 512, 64, 4, 256
+    torch.manual_seed(7)
+    wrapper = flashinfer.BatchMLAPagedAttentionWrapper(
+        torch.empty(64 * 1024 ** 2, device="cuda", dtype=torch.uint8))
+    q_nope = torch.randn(rows, heads, dim_ckv, device="cuda", dtype=torch.bfloat16) * 0.1
+    q_pe = torch.randn(rows, heads, dim_kpe, device="cuda", dtype=torch.bfloat16) * 0.1
+    ckv = torch.randn(total, dim_ckv, device="cuda", dtype=torch.bfloat16) * 0.1
+    kpe = torch.randn(total, dim_kpe, device="cuda", dtype=torch.bfloat16) * 0.1
+
+    def attend(indices, want_lse):
+        indptr = torch.arange(0, rows + 1, device="cuda", dtype=torch.int32)
+        wrapper.plan(qo_indptr=indptr, kv_indptr=indptr * indices.shape[1],
+                     kv_indices=indices.reshape(-1),
+                     kv_len_arr=torch.full((rows,), indices.shape[1], device="cuda",
+                                           dtype=torch.int32),
+                     num_heads=heads, head_dim_ckv=dim_ckv, head_dim_kpe=dim_kpe,
+                     page_size=1, causal=False, sm_scale=(dim_ckv + dim_kpe) ** -0.5,
+                     q_data_type=torch.bfloat16, kv_data_type=torch.bfloat16)
+        if want_lse:
+            return wrapper.run(q_nope, q_pe, ckv.unsqueeze(1), kpe.unsqueeze(1),
+                               return_lse=True, return_lse_base_on_e=True)
+        return wrapper.run(q_nope, q_pe, ckv.unsqueeze(1), kpe.unsqueeze(1)), None
+
+    full = torch.arange(total, device="cuda", dtype=torch.int32).unsqueeze(0).expand(rows, -1).contiguous()
+    whole, _ = attend(full, False)
+    parts = []
+    for half in (torch.arange(0, total // 2, device="cuda", dtype=torch.int32),
+                 torch.arange(total // 2, total, device="cuda", dtype=torch.int32)):
+        indices = half.unsqueeze(0).expand(rows, -1).contiguous()
+        parts.append(attend(indices, True))
+    merged = Glm53Model.merge_dcp(parts).to(torch.bfloat16)
+    rel = ((merged.float() - whole.float()).abs().max()
+           / whole.float().abs().max()).item()
+    assert rel < 5e-2, f"DCP 合并与整体计算偏差过大: {rel:.2e}"
+
+
 def check_pp_split():
     # 段切分正确性：把 4 层缩配模型切成 [0,3) 与 [3,4) 两段，第 4 层是 shared 层，
     # 必须复用上一段第 3 层算出的 top-k。拼起来的结果要与整段前向完全一致。
@@ -605,6 +646,8 @@ def main():
     print("完整前向编排与层间 carry: OK")
     check_pp_split()
     print("PP 段切分（跨段继承 top-k）: OK")
+    check_dcp_merge()
+    print("DCP 两路 LSE 合并: OK")
     if not args.skip_load:
         check_reduced_load(config, args.world)
         print("缩配权重加载: OK")

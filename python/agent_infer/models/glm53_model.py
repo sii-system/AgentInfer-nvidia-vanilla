@@ -345,6 +345,23 @@ class Glm53Model:
 
         return flashinfer.rmsnorm(x, weight, self.config["rms_norm_eps"])
 
+    @staticmethod
+    def merge_dcp(parts):
+        """合并 DCP 各 rank 的部分注意力结果。
+
+        parts 为 [(out_i, lse_i)]，lse 是自然对数的 logsumexp。公式取自 SGLang
+        的 cp_lse_ag_out_rs：global = logsumexp(lse_i)，out = sum(out_i * exp(lse_i - global))。
+        MLA 不切头，因此这里不做重排，与 MHA 变体的区别仅此一处。
+        """
+        assert parts, "DCP 合并至少需要一路结果"
+        if len(parts) == 1:
+            return parts[0][0]
+        lses = torch.stack([lse.float() for _, lse in parts], dim=0)
+        global_lse = torch.logsumexp(lses, dim=0)
+        merged = sum(out.float() * torch.exp(lse.float() - global_lse).unsqueeze(-1)
+                     for out, lse in parts)
+        return merged.to(parts[0][0].dtype)
+
     def rope(self, q, k, positions):
         # MLA 与 indexer 的 RoPE 都是 interleave 排布，且只作用前 64 维。
         import flashinfer

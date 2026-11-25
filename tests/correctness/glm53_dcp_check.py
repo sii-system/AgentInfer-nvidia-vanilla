@@ -1,6 +1,8 @@
 import torch
 import flashinfer
 
+from agent_infer.models.glm53_model import Glm53Model
+
 # DCP 的最小数值验证：把同一条 KV 序列切成两段分别做稀疏 MLA，各自拿到
 # out 与 LSE，再按 SGLang cp_lse_ag_out_rs 的公式合并，结果应与一次性
 # 对整段做注意力一致。公式取自 sglang/srt/layers/dcp/comm.py：
@@ -61,10 +63,7 @@ def main():
         parts.append((out.float(), lse.float()))
     torch.cuda.synchronize()
 
-    lses = torch.stack([lse for _, lse in parts], dim=0)
-    global_lse = torch.logsumexp(lses, dim=0)
-    merged = sum(out * torch.exp(lse - global_lse).unsqueeze(-1) for out, lse in parts)
-    merged = merged.to(torch.bfloat16)
+    merged = Glm53Model.merge_dcp(parts)
 
     diff = (merged.float() - whole.float()).abs()
     rel = diff.max().item() / whole.float().abs().max().item()
