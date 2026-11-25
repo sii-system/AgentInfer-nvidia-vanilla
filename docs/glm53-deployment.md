@@ -44,15 +44,28 @@ cache_group_blocks: {glm53: 64}
 前向次数确实从 12 降到 7，但墙钟反而慢了 25%。原因不在 MTP，而在本仓 MoE 走"逐专家 gather + 单个 GEMM"的正确性路径：1~2 行时 host 侧的 `nonzero`/`unique` 同步占绝对主导，使得两行前向与 MTP 层（本身就是一整层 256 专家 MoE）的开销被显著放大。
 **换成分组 GEMM 后是否会加速属于推测，未实测**（本轮尝试 `m_grouped_fp8_gemm_nt_contiguous` 得到 rel=1.44 的错误结果后已回退）。
 
-## 三、已知缺陷（代码在但不完整）
+## 三、已知缺陷
+
+### 已修（第三轮审查后）
+
+| 项 | 修法 |
+|---|---|
+| `weight_layout_version` 未随 `mtp.*` 新增键递增 | 升到 2。否则 device cache 会用同一 deployment_key 返回旧布局，`mtp_layer` 静默为 None |
+| MTP 的 `carry` 默认 0 | 改为主层 full 层数（21）。否则 MTP 读写主层 0 的 index-K，覆盖其已写入的行 |
+| `bind_cache` 漏绑 MTP 层 | MTP 的 latent 与 index-K/scale 一并绑定 |
+| `merge_dcp` 缺 nan 清洗 | 与 SGLang 的 `cp_lse_ag_out_rs` 对齐，避免全 `-inf` 行产生 nan 进入残差流 |
+| MTP 子加载白搬 embedding/lm_head | 加 `skip_shared`，省下约 3.5 GiB 峰值搬运 |
+| `fill_visible` 对 `first_block == 0` 的隐式依赖 | 在 `cache_groups` 里显式写 `policy="full"` 并注明耦合 |
+| 池里 `nbytes % shape[0] == 0` 恒真断言 | 改为校验 spec 首维恰为每块 token 数 |
+
+### 未修（需要设计决策或硬件条件）
 
 | 缺陷 | 影响 |
 |---|---|
-| MTP 层的历史 KV 从未写入 | draft 的可见窗口覆盖全历史，但只有 draft 位置写过 → 历史读到全零。因此 63.6%/83.3% 只是**下界**，不能证明 MTP 层体完整工作 |
+| **MTP 层的历史 KV 从未写入** | draft 的可见窗口覆盖全历史，但只有 draft 位置写过 → 历史读到全零。因此 63.6%/83.3% 只是**下界**，不能证明 MTP 层体完整工作 |
 | `mla(slot_range=)` 返回元组 | 与层循环期望的张量不兼容，DCP 在生产路径**不可达**，仅测试可用 |
-| `fill_visible` 依赖 `first_block == 0` | 只对 `full` 组成立；`window` 策略启用后会在窗口刚滑动的整块内静默多看已滑出的槽位 |
 | 池的 `initialized` 字段无人消费 | 页复用后读到的是**有限但错误**的旧值，比 NaN 更难查 |
-| `_sparse_mla` 每行一次 device 同步 | `max_batch_tokens=4096` × 39 个 full 层 ≈ 16 万次同步/次 prefill；这是 decode CUDA graph 上不了的根因 |
+| `_sparse_mla` 逐行同步（已按行数自适应） | prefill 路径改为布尔掩码，等价性已验证但**提速未证实**（本机为共享环境，解码延迟噪声 774~1808 ms/token，无法做可信 A/B） |
 | PP 每段各分配全量缓存 | 两实例各约 400 MB/段，真实预算下就是 2× |
 | host 缓存 daemon 不抗客户端断连 | 客户端正常结束会话时 daemon 会在工作线程抛 `ConnectionResetError` 并退出（锁页 756 GB 归零）。推理侧崩一次就会连带它，89 s 收益退回 214 s |
 
