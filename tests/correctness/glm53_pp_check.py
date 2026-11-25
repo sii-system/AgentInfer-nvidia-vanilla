@@ -30,8 +30,9 @@ def main():
     assert stages * args.tp == world, f"world={world} 必须是 tp={args.tp} 的整数倍"
     stage, tp_rank = rank // args.tp, rank % args.tp
     tp_group = dist.new_group(list(range(stage * args.tp, (stage + 1) * args.tp)))
-    # 段间只由两个 0 号 rank 通信，用专用 2-rank 组，避免与 world 组的 barrier 交错。
-    boundary_group = dist.new_group([0, args.tp])
+    # 段边界走 gloo（CPU）广播：把数值正确性与 NCCL 拓扑解耦，
+    # 避免与 TP 子组的 collective 在同一线程上交错。
+    boundary_group = dist.new_group([0, args.tp], backend="gloo")
 
     start, end = (0, args.split) if stage == 0 else (args.split, model_config["num_hidden_layers"])
     started = time.monotonic()
@@ -87,33 +88,26 @@ def main():
                                             start, end, (None, None, 0))
             # 段间只传一份：hidden 与 top-k 在所有 TP rank 上相同，由 0 号 rank 发出。
             if tp_rank == 0:
-                # 段间按固定顺序发四份：hidden、top-k 槽位、有效长度、full 层序号。
+                # 段间按固定顺序广播四份：hidden、top-k 槽位、有效长度、full 层序号。
                 for tensor in (x.detach().contiguous(), carry[0].contiguous(),
                                carry[1].to(torch.int32).contiguous(),
-                               torch.tensor([carry[2]], device="cuda", dtype=torch.int32)):
-                    dist.send(tensor, dst=args.tp, group=boundary_group)
+                               torch.tensor([carry[2]], dtype=torch.int32)):
+                    dist.broadcast(tensor.cpu() if tensor.is_cuda else tensor,
+                                   src=0, group=boundary_group)
             dist.barrier(group=tp_group)
         else:
+            rows_n = len(positions)
+            x_cpu = torch.empty(rows_n, model_config["hidden_size"], dtype=torch.bfloat16)
+            slots_cpu = torch.empty(rows_n, model_config["index_topk"], dtype=torch.int32)
+            lens_cpu = torch.empty(rows_n, dtype=torch.int32)
+            ordinal_cpu = torch.empty(1, dtype=torch.int32)
             if tp_rank == 0:
-                x = torch.empty(len(positions), model_config["hidden_size"],
-                                device="cuda", dtype=torch.bfloat16)
-                dist.recv(x, src=0, group=boundary_group)
-                slots = torch.empty(len(positions), model_config["index_topk"],
-                                    device="cuda", dtype=torch.int32)
-                dist.recv(slots, src=0, group=boundary_group)
-                lens = torch.empty(len(positions), device="cuda", dtype=torch.int32)
-                dist.recv(lens, src=0, group=boundary_group)
-                ordinal = torch.empty(1, device="cuda", dtype=torch.int32)
-                dist.recv(ordinal, src=0, group=boundary_group)
-                carry = (slots, lens, int(ordinal[0]))
-            else:
-                x = torch.empty(len(positions), model_config["hidden_size"],
-                                device="cuda", dtype=torch.bfloat16)
-                slots = torch.empty(len(positions), model_config["index_topk"],
-                                    device="cuda", dtype=torch.int32)
-                lens = torch.empty(len(positions), device="cuda", dtype=torch.int32)
-                carry = (slots, lens, 0)
-                ordinal = torch.empty(1, device="cuda", dtype=torch.int32)
+                for tensor in (x_cpu, slots_cpu, lens_cpu, ordinal_cpu):
+                    dist.broadcast(tensor, src=0, group=boundary_group)
+            x = x_cpu.to("cuda")
+            slots = slots_cpu.to("cuda")
+            lens = lens_cpu.to("cuda")
+            ordinal = ordinal_cpu.to("cuda")
             # 段内广播：hidden 与 top-k 在所有 TP rank 上一致。
             for tensor in (x, slots, lens, ordinal):
                 dist.broadcast(tensor, src=stage * args.tp, group=tp_group)
