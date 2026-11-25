@@ -1,10 +1,12 @@
 import argparse
 from pathlib import Path
+from types import SimpleNamespace
 
 import torch
 import yaml
 
-from agent_infer.models.glm53_model import BLOCK, Glm53Model, dequant_block_fp8, page_size_of
+from agent_infer.kernels.fp8_blockwise import BLOCK, dequant
+from agent_infer.models.glm53_model import Glm53Model, page_size_of
 from agent_infer.models.checkpoint_loader import open_checkpoint_loader
 from agent_infer.runtime.cache import CacheGroupSpec
 
@@ -32,7 +34,7 @@ def check_scale_orientation(config):
         weight = loader.read(name + ".weight")
         scale = loader.read(name + ".weight_scale_inv")
         assert tuple(scale.shape) == (weight.shape[0] // BLOCK, weight.shape[1] // BLOCK)
-        got = dequant_block_fp8(weight, scale)
+        got = dequant(weight, scale)
         for row, col in ((0, 0), (BLOCK - 1, BLOCK - 1), (BLOCK, BLOCK), (weight.shape[0] - 1, weight.shape[1] - 1)):
             expected = weight[row, col].to(torch.float32) * scale[row // BLOCK, col // BLOCK]
             actual = got[row, col].to(torch.float32)
@@ -49,7 +51,7 @@ def check_kv_b_split(config, world):
     per_head = config["qk_nope_head_dim"] + config["v_head_dim"]
     assert per_head % BLOCK != 0, "本校验的前提是头边界与 128 块不对齐"
     heads = config["num_attention_heads"]
-    full = dequant_block_fp8(weight, scale).view(heads, per_head, config["kv_lora_rank"])
+    full = dequant(weight, scale).view(heads, per_head, config["kv_lora_rank"])
     assert full.shape == (heads, per_head, config["kv_lora_rank"])
     local = heads // world
     part = full[:local]
@@ -116,6 +118,120 @@ def check_cache_groups(config, world):
     assert spec.block_bytes == 78 * 64 * 576 * 2 + 21 * 64 * 132
 
 
+def block_quant_weight(weight):
+    # 权重按 128x128 块量化；N 不是 128 倍数时按 checkpoint 的做法填充末块（如 kv_a 的 576）。
+    block = BLOCK
+    n, k = weight.shape
+    n_pad = -(-n // block) * block
+    k_pad = -(-k // block) * block
+    padded = torch.zeros(n_pad, k_pad, device=weight.device, dtype=weight.dtype)
+    padded[:n, :k] = weight
+    view = padded.view(n_pad // block, block, k_pad // block, block).permute(0, 2, 1, 3)
+    scale = (view.abs().amax(dim=(2, 3)).clamp(min=1e-9) / 448.0).float()
+    q = (view / scale[:, :, None, None]).to(torch.float8_e4m3fn).permute(0, 2, 1, 3).reshape(n_pad, k_pad)
+    return q[:n, :k].contiguous(), scale.contiguous()
+
+
+def check_fp8_linear():
+    # fp8 块量化线性层：激活按 token 分组量化，权重按 128x128 块，与按块反量化的参考对齐。
+    from agent_infer.kernels import fp8_blockwise
+
+    torch.manual_seed(7)
+    for m, k, n in ((256, 512, 256), (8, 2048, 1024)):
+        x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16) * 0.1
+        w = torch.randn(n, k, device="cuda", dtype=torch.bfloat16) * 0.1
+        wq, ws = block_quant_weight(w)
+        got = fp8_blockwise.linear(x, wq, ws)
+        q, s = fp8_blockwise.per_token_group_quant(x)
+        act = q.to(torch.float32) * s.repeat_interleave(BLOCK, 1)
+        ref = act @ fp8_blockwise.dequant(wq, ws).to(torch.float32).t()
+        rel = ((got.to(torch.float32) - ref).abs().max() / ref.abs().max()).item()
+        assert rel < 2e-2, f"fp8 线性层偏差过大: M={m} K={k} N={n} rel={rel}"
+
+
+def build_mla_layer(config, world, device="cuda"):
+    # 合成一层 MLA 权重（q_a/kv_a/q_b/o 走 fp8 块量化，w_kc/w_vc 为 bf16 派生）。
+    from agent_infer.kernels import fp8_blockwise
+
+    torch.manual_seed(11)
+    heads = config["num_attention_heads"] // world
+    hidden, q_lora = config["hidden_size"], config["q_lora_rank"]
+    kv_lora, rope_dim = config["kv_lora_rank"], config["qk_rope_head_dim"]
+    qk_nope, v_dim = config["qk_nope_head_dim"], config["v_head_dim"]
+
+    def quant(n, k):
+        return block_quant_weight((torch.randn(n, k, device=device, dtype=torch.bfloat16) * 0.05))
+
+    def plain(n):
+        return torch.randn(n, device=device, dtype=torch.bfloat16) * 0.1 + 1.0
+
+    layer = SimpleNamespace(
+        q_a=quant(q_lora, hidden),
+        q_a_norm=plain(q_lora),
+        q_b=quant(heads * (qk_nope + rope_dim), q_lora),
+        kv_a=quant(kv_lora + rope_dim, hidden),
+        kv_a_norm=plain(kv_lora),
+        w_kc=torch.randn(heads, qk_nope, kv_lora, device=device, dtype=torch.bfloat16) * 0.05,
+        w_vc=torch.randn(heads, kv_lora, v_dim, device=device, dtype=torch.bfloat16) * 0.05,
+        o=quant(hidden, heads * v_dim),
+    )
+    return layer
+
+
+def check_mla(config, world):
+    # 与显式展开 k/v 的参考实现对照，验证吸收、RoPE、缩放与 w_vc 转置。
+    from agent_infer.kernels import fp8_blockwise
+
+    model = Glm53Model.__new__(Glm53Model)
+    model.config, model.rank, model.world, model.group = config, 0, world, None
+    model.heads = config["num_attention_heads"] // world
+    tokens, history = 1, 64
+    heads = model.heads
+    qk_nope, rope_dim = config["qk_nope_head_dim"], config["qk_rope_head_dim"]
+    kv_lora, v_dim = config["kv_lora_rank"], config["v_head_dim"]
+    layer = build_mla_layer(config, world)
+
+    x_norm = torch.randn(tokens, config["hidden_size"], device="cuda", dtype=torch.bfloat16) * 0.1
+    latent_nope = torch.randn(history, kv_lora, device="cuda", dtype=torch.bfloat16) * 0.1
+    k_pe_hist = torch.randn(history, rope_dim, device="cuda", dtype=torch.bfloat16) * 0.1
+    positions = torch.arange(history - tokens, history, device="cuda", dtype=torch.int64)
+    latent = torch.cat((latent_nope, k_pe_hist), dim=-1)
+
+    qo_indptr = torch.tensor([0, tokens], device="cuda", dtype=torch.int32)
+    kv_indptr = torch.tensor([0, history], device="cuda", dtype=torch.int32)
+    kv_indices = torch.arange(history, device="cuda", dtype=torch.int32)
+    kv_lens = torch.tensor([history], device="cuda", dtype=torch.int32)
+    write_rows = torch.arange(history - tokens, history, device="cuda", dtype=torch.int64)
+    got, row = model.mla(layer, x_norm, positions, latent, write_rows,
+                         qo_indptr, kv_indptr, kv_indices, kv_lens)
+
+    # 参考：独立算一遍 q_abs / q_pe，再对全部历史做 softmax 与加权求和。
+    q_lora = model.norm(fp8_blockwise.linear(x_norm, *layer.q_a), layer.q_a_norm)
+    q = fp8_blockwise.linear(q_lora, *layer.q_b).view(tokens, heads, qk_nope + rope_dim)
+    kv_a = fp8_blockwise.linear(x_norm, *layer.kv_a)
+    kv_new = model.norm(kv_a[:, :kv_lora], layer.kv_a_norm)
+    k_pe_new = kv_a[:, kv_lora:].unsqueeze(1)
+    q_pe, k_pe_new = model.rope(q[..., qk_nope:].contiguous(), k_pe_new, positions)
+    row_expect = torch.cat((kv_new, k_pe_new.squeeze(1)), dim=-1)
+    assert torch.allclose(row.to(torch.float32), row_expect.to(torch.float32), atol=1e-3), \
+        "latent 行的拼接顺序或 RoPE 结果与参考不一致"
+
+    nope_now = latent[:, :kv_lora].to(torch.float32)
+    pe_now = latent[:, kv_lora:].to(torch.float32)
+    q_abs = torch.einsum("thd,hdk->thk", q[..., :qk_nope].to(torch.float32), layer.w_kc.to(torch.float32))
+    scores = torch.einsum("thk,sk->ths", q_abs, nope_now)
+    scores += torch.einsum("thd,sd->ths", q_pe.to(torch.float32), pe_now)
+    probs = torch.softmax(scores * config["qk_head_dim"] ** -0.5, dim=-1)
+    # 先在 latent 空间对历史加权求和，再乘 w_vc 回到 v 空间（与吸收式等价）。
+    context = torch.einsum("ths,sk->thk", probs, nope_now)
+    value = torch.einsum("thk,hkv->thv", context, layer.w_vc.to(torch.float32))
+    expect = fp8_blockwise.linear(value.to(torch.bfloat16).flatten(1), *layer.o)
+
+    rel = ((got.to(torch.float32) - expect.to(torch.float32)).abs().max()
+           / expect.to(torch.float32).abs().max()).item()
+    assert rel < 5e-2, f"MLA 与参考偏差过大: rel={rel}"
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", default="configs/glm53.yaml")
@@ -132,6 +248,10 @@ def main():
     print("kv_b_proj 按头拆分: OK")
     check_cache_groups(config, args.world)
     print("缓存组: OK")
+    check_fp8_linear()
+    print("fp8 块量化线性层: OK")
+    check_mla(config, args.world)
+    print("MLA 吸收式注意力: OK")
     if not args.skip_load:
         check_reduced_load(config, args.world)
         print("缩配权重加载: OK")

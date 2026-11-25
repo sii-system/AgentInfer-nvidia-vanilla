@@ -3,20 +3,11 @@ from types import SimpleNamespace
 
 import torch
 
+from agent_infer.kernels.fp8_blockwise import BLOCK, dequant
 from agent_infer.models.checkpoint_loader import open_checkpoint_loader
 from agent_infer.runtime.cache import CacheGroupSpec, CacheTensorSpec
 
 FP8_DTYPE = torch.float8_e4m3fn
-BLOCK = 128
-
-
-def dequant_block_fp8(weight, scale):
-    # weight [N, K] fp8，scale [ceil(N/128), ceil(K/128)] fp32，块内共用同一 scale。
-    n, k = weight.shape
-    rows, cols = -(-n // BLOCK), -(-k // BLOCK)
-    assert tuple(scale.shape) == (rows, cols), f"块 scale 形状不匹配: {tuple(scale.shape)} vs {(rows, cols)}"
-    expanded = scale.repeat_interleave(BLOCK, 0).repeat_interleave(BLOCK, 1)[:n, :k]
-    return (weight.to(torch.float32) * expanded).to(torch.bfloat16)
 
 
 def page_size_of(config):
@@ -102,7 +93,7 @@ class Glm53Model:
                 # kv_b_proj 每头 448 行，448 不是 128 的整数倍，块 scale 无法按头切；
                 # 整块反量化后再取本地头。
                 kv_b_weight, kv_b_scale = fp8(prefix + "self_attn.kv_b_proj")
-                kv_b = dequant_block_fp8(kv_b_weight, kv_b_scale)
+                kv_b = dequant(kv_b_weight, kv_b_scale)
                 del kv_b_weight, kv_b_scale
                 kv_b = kv_b.view(-1, kv_b_out, c["kv_lora_rank"])[rank * heads:(rank + 1) * heads]
                 entry["w_kc"] = kv_b[:, :qk].contiguous()
@@ -195,3 +186,63 @@ class Glm53Model:
 
             dist.all_reduce(tensor, group=self.group)
         return tensor
+
+    def norm(self, x, weight):
+        import flashinfer
+
+        return flashinfer.rmsnorm(x, weight, self.config["rms_norm_eps"])
+
+    def rope(self, q, k, positions):
+        # MLA 与 indexer 的 RoPE 都是 interleave 排布，且只作用前 64 维。
+        import flashinfer
+
+        return flashinfer.rope.apply_rope_pos_ids(
+            q, k, positions, interleave=True, rope_theta=self.config["rope_theta"])
+
+    def mla(self, layer, x_norm, positions, latent, write_rows, qo_indptr, kv_indptr, kv_indices, kv_lens):
+        # 先把本步 KV 写进 latent 再 attend：DSA 的可见历史包含当前 token。
+        # latent 的末 576 维布局是 [kv_lora 512 | rope 后的 k_pe 64]。
+        from agent_infer.kernels import fp8_blockwise
+
+        heads = self.heads
+        qk_nope = self.config["qk_nope_head_dim"]
+        rope_dim = self.config["qk_rope_head_dim"]
+        c = self.config
+        q_lora = self.norm(fp8_blockwise.linear(x_norm, *layer.q_a), layer.q_a_norm)
+        q = fp8_blockwise.linear(q_lora, *layer.q_b).view(-1, heads, qk_nope + rope_dim)
+        kv_a = fp8_blockwise.linear(x_norm, *layer.kv_a)
+        kv_lora = self.norm(kv_a[:, :c["kv_lora_rank"]], layer.kv_a_norm)
+        k_pe = kv_a[:, c["kv_lora_rank"]:].unsqueeze(1)
+        q_pe = q[..., qk_nope:].contiguous()
+        q_pe, k_pe = self.rope(q_pe, k_pe, positions)
+        row = torch.cat((kv_lora, k_pe.squeeze(1)), dim=-1)
+        latent[write_rows] = row
+        # 吸收：q_nope 先乘 w_kc 落到 latent 空间，attention 输出再乘 w_vc 回到 v 空间。
+        q_abs = torch.einsum("thd,hdk->thk", q[..., :qk_nope].to(torch.float32),
+                             layer.w_kc.to(torch.float32)).to(torch.bfloat16)
+        wrapper = self._mla_wrapper(x_norm.shape[0], heads)
+        wrapper.plan(qo_indptr=qo_indptr, kv_indptr=kv_indptr, kv_indices=kv_indices,
+                     kv_len_arr=kv_lens, num_heads=heads, head_dim_ckv=c["kv_lora_rank"],
+                     head_dim_kpe=rope_dim, page_size=1, causal=False,
+                     sm_scale=c["qk_head_dim"] ** -0.5,
+                     q_data_type=torch.bfloat16, kv_data_type=torch.bfloat16)
+        # page_size=1 时期望 rank 3 视图：[页数, 1, 维度]。
+        ckv = latent[:, :c["kv_lora_rank"]].unsqueeze(1)
+        kpe = latent[:, c["kv_lora_rank"]:].unsqueeze(1)
+        attn = wrapper.run(q_abs, q_pe.contiguous(), ckv, kpe)
+        out = torch.einsum("thk,hkv->thv", attn.to(torch.float32),
+                           layer.w_vc.to(torch.float32)).to(torch.bfloat16)
+        return fp8_blockwise.linear(out.flatten(1), *layer.o), row
+
+    def _mla_wrapper(self, rows, heads):
+        # MLA 的 plan 每次调用都会回读元数据，复用同一 workspace 避免反复分配。
+        import flashinfer
+
+        key = (rows, heads)
+        cached = getattr(self, "_mla_wrappers", None)
+        if cached is None:
+            cached = self._mla_wrappers = {}
+        if key not in cached:
+            workspace = torch.empty(64 * 1024 ** 2, device="cuda", dtype=torch.uint8)
+            cached[key] = flashinfer.BatchMLAPagedAttentionWrapper(workspace)
+        return cached[key]
