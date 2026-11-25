@@ -452,7 +452,8 @@ class Glm53Model:
 
         return self.norm(fp8_blockwise.linear(x_norm, *layer.q_a), layer.q_a_norm)
 
-    def mla(self, layer, x_norm, q_lora, positions, latent, write_rows, slot_indices, slot_lens):
+    def mla(self, layer, x_norm, q_lora, positions, latent, write_rows, slot_indices,
+            slot_lens, slot_range=None, return_pre_proj=False):
         # 先把本步 KV 写进 latent 再 attend：DSA 的可见历史包含当前 token。
         # latent 的末 576 维布局是 [kv_lora 512 | rope 后的 k_pe 64]。
         from agent_infer.kernels import fp8_blockwise
@@ -472,12 +473,26 @@ class Glm53Model:
         # 吸收：q_nope 先乘 w_kc 落到 latent 空间，attention 输出再乘 w_vc 回到 v 空间。
         q_abs = torch.einsum("thd,hdk->thk", q[..., :qk_nope].to(torch.float32),
                              layer.w_kc.to(torch.float32)).to(torch.bfloat16)
+        if slot_range is not None:
+            # DCP：本 rank 只对本区间的槽位做注意力，返回部分结果与 LSE 供跨 rank 合并。
+            lo, hi = slot_range
+            own = (slot_indices >= lo) & (slot_indices < hi)
+            order = torch.argsort(~own, dim=1, stable=True)
+            # latent 仍是完整缓存时保留全局槽位；若各 rank 只持有自己的切片，
+            # 这里就要减去 lo 映射到本地行号（与缓存布局配套）。
+            local = torch.gather(torch.where(own, slot_indices,
+                                             torch.full_like(slot_indices, -1)), 1, order)
+            counts = own.sum(dim=1).to(torch.int32)
+            return self._sparse_mla(q_abs, q_pe.contiguous(), latent, local, counts,
+                                    want_lse=True)
         attn = self._sparse_mla(q_abs, q_pe.contiguous(), latent, slot_indices, slot_lens)
+        if return_pre_proj:
+            return attn
         out = torch.einsum("thk,hkv->thv", attn.to(torch.float32),
                            layer.w_vc.to(torch.float32)).to(torch.bfloat16)
         return self.row_linear(out.flatten(1), layer.o)
 
-    def _sparse_mla(self, q_abs, q_pe, latent, slot_indices, slot_lens):
+    def _sparse_mla(self, q_abs, q_pe, latent, slot_indices, slot_lens, want_lse=False):
         # 每行 query 独立成 batch：无需 gather，且头数可随 TP 切分。
         import torch as _torch
 
@@ -502,8 +517,13 @@ class Glm53Model:
                      head_dim_kpe=self.config["qk_rope_head_dim"], page_size=1, causal=False,
                      sm_scale=self.config["qk_head_dim"] ** -0.5,
                      q_data_type=_torch.bfloat16, kv_data_type=_torch.bfloat16)
-        return wrapper.run(q_abs, q_pe, latent[:, :self.config["kv_lora_rank"]].unsqueeze(1),
-                           latent[:, self.config["kv_lora_rank"]:].unsqueeze(1))
+        ckv = latent[:, :self.config["kv_lora_rank"]].unsqueeze(1)
+        kpe = latent[:, self.config["kv_lora_rank"]:].unsqueeze(1)
+        if want_lse:
+            # DCP 需要自然对数的 LSE 才能跨 rank 合并部分注意力结果。
+            return wrapper.run(q_abs, q_pe, ckv, kpe, return_lse=True,
+                               return_lse_base_on_e=True)
+        return wrapper.run(q_abs, q_pe, ckv, kpe)
 
     def _mla_wrapper(self):
         # MLA 的 plan 每步重设即可，workspace 只分配一次，避免按行数无界增长。

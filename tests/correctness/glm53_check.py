@@ -333,6 +333,40 @@ def check_indexer(config, world):
         assert (slots[t, count:] == -1).all(), "越界项必须填 -1 且集中在尾部"
 
 
+def check_dcp_mla():
+    # 在真实 MLA 层上验证 DCP：把可见槽位切成两段各自计算并合并，结果应与
+    # 一次性对全部槽位做注意力一致。
+    config = reduced_full_config()
+    model = Glm53Model.__new__(Glm53Model)
+    model.config, model.rank, model.world, model.group = config, 0, 1, None
+    model.heads = config["num_attention_heads"]
+    layer = build_mla_layer(config, 1)
+
+    rows, history = 3, 64
+    x_norm = torch.randn(rows, config["hidden_size"], device="cuda", dtype=torch.bfloat16) * 0.1
+    q_lora = torch.randn(rows, config["q_lora_rank"], device="cuda", dtype=torch.bfloat16) * 0.1
+    positions = torch.arange(history - rows, history, device="cuda", dtype=torch.int64)
+    write_rows = positions.clone()
+    latent_dim = config["kv_lora_rank"] + config["qk_rope_head_dim"]
+    latent = torch.randn(history, latent_dim, device="cuda", dtype=torch.bfloat16) * 0.1
+    slot_indices = torch.arange(history, device="cuda", dtype=torch.int32).unsqueeze(0).expand(
+        rows, -1).contiguous()
+    slot_lens = torch.full((rows,), history, device="cuda", dtype=torch.int32)
+
+    whole = model.mla(layer, x_norm, q_lora, positions, latent, write_rows,
+                      slot_indices, slot_lens, return_pre_proj=True)
+    parts = []
+    for lo, hi in ((0, history // 2), (history // 2, history)):
+        out, lse = model.mla(layer, x_norm, q_lora, positions, latent, write_rows,
+                             slot_indices, slot_lens, slot_range=(lo, hi))
+        parts.append((out, lse))
+    # 两侧都取 o_proj 之前的注意力输出，口径一致。
+    merged = Glm53Model.merge_dcp(parts)
+    rel = ((merged.float() - whole.float()).abs().max()
+           / whole.float().abs().max()).item()
+    assert rel < 5e-2, f"层内 DCP 切分合并与整体计算偏差过大: {rel:.2e}"
+
+
 def check_dcp_merge():
     # DCP 把序列切成两段各自做稀疏 MLA，再按 LSE 合并；结果应与整体计算一致。
     # 合并本身走 Glm53Model.merge_dcp，保证脚本与模型用的是同一份公式。
@@ -648,6 +682,8 @@ def main():
     print("PP 段切分（跨段继承 top-k）: OK")
     check_dcp_merge()
     print("DCP 两路 LSE 合并: OK")
+    check_dcp_mla()
+    print("DCP 层内切分与合并: OK")
     if not args.skip_load:
         check_reduced_load(config, args.world)
         print("缩配权重加载: OK")
