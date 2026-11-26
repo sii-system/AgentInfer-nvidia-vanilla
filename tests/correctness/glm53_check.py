@@ -413,6 +413,46 @@ def check_dcp_merge():
     assert rel < 5e-2, f"DCP 合并与整体计算偏差过大: {rel:.2e}"
 
 
+def check_moe_grouped(world):
+    # 分组 GEMM 只在行数较多时启用（解码 1 行时补齐浪费过大），这里用足够多的
+    # token 强制走分组路径，并与逐专家参考对照。
+    from agent_infer.kernels import fp8_blockwise
+
+    cfg = reduced_moe_config()
+    model = Glm53Model.__new__(Glm53Model)
+    model.config, model.world, model.rank, model.group = cfg, world, 0, None
+    layer = build_moe_layer(cfg, world)
+    tokens, hidden, width = 600, cfg["hidden_size"], cfg["moe_intermediate_size"] // world
+    x = torch.randn(tokens, hidden, device="cuda", dtype=torch.bfloat16) * 0.1
+    got = model.moe(layer, x)
+
+    logits = torch.mm(x, layer.moe_gate.t(), out_dtype=torch.float32)
+    scores = torch.sigmoid(logits)
+    ids = torch.topk(scores + layer.moe_bias, cfg["num_experts_per_tok"], dim=-1).indices
+    w = scores.gather(-1, ids)
+    w = w / (w.sum(-1, keepdim=True) + 1e-20)
+    w = w * cfg["routed_scaling_factor"]
+    ref = torch.zeros(tokens, hidden, device="cuda", dtype=torch.float32)
+    for expert in range(cfg["n_routed_experts"]):
+        mask = ids == expert
+        rows = mask.any(dim=1).nonzero(as_tuple=True)[0]
+        if rows.numel() == 0:
+            continue
+        gate_up_w = fp8_blockwise.dequant(*model.expert_slice(layer.moe_gate_up, expert)).float()
+        down_w = fp8_blockwise.dequant(*model.expert_slice(layer.moe_down, expert)).float()
+        gu = x[rows].float() @ gate_up_w.t()
+        act = torch.nn.functional.silu(gu[:, :width]) * gu[:, width:]
+        share = mask[rows].to(torch.float32)
+        weight = (share * w[rows]).sum(dim=1, keepdim=True)
+        ref.index_add_(0, rows, (act @ down_w.t()) * weight)
+    hidden_states = torch.nn.functional.silu(
+        fp8_blockwise.linear(x, *layer.shared_gate))
+    hidden_states = hidden_states * fp8_blockwise.linear(x, *layer.shared_up)
+    ref = ref + hidden_states.float() @ fp8_blockwise.dequant(*layer.shared_down).float().t()
+    rel = ((got.float() - ref).abs().max() / ref.abs().max()).item()
+    assert rel < 5e-2, f"分组 MoE 与逐专家参考偏差过大: rel={rel}"
+
+
 def check_pp_split():
     # 段切分正确性：把 4 层缩配模型切成 [0,3) 与 [3,4) 两段，第 4 层是 shared 层，
     # 必须复用上一段第 3 层算出的 top-k。拼起来的结果要与整段前向完全一致。
@@ -681,6 +721,8 @@ def main():
     # MoE 校验固定 world=1：中间维必须保持 128 的整数倍才能分组量化，TP 语义在并行校验里覆盖。
     check_moe(1)
     print("MoE 路由与专家 FFN: OK")
+    check_moe_grouped(1)
+    print("MoE 分组 GEMM（多行路径）: OK")
     check_forward()
     print("完整前向编排与层间 carry: OK")
     check_pp_split()

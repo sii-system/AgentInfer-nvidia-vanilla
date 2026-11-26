@@ -319,18 +319,95 @@ class Glm53Model:
         topk_w = topk_w * c["routed_scaling_factor"]
 
         width = c["moe_intermediate_size"] // self.world
-        out = torch.zeros_like(x)
-        for expert in torch.unique(topk_ids).tolist():
-            rows, slot = (topk_ids == expert).nonzero(as_tuple=True)
-            gate_up = fp8_blockwise.linear(x[rows], *self.expert_slice(layer.moe_gate_up, expert))
-            act = torch.nn.functional.silu(gate_up[:, :width]) * gate_up[:, width:]
-            down = fp8_blockwise.linear(act, *self.expert_slice(layer.moe_down, expert))
-            out.index_add_(0, rows, down * topk_w[rows, slot].unsqueeze(-1).to(down.dtype))
+        # deep_gemm 的分组 GEMM 要求行按专家号排序、总行数对齐 128；行数太少时
+        # 补齐的浪费会盖过收益（解码 1 行时 8 个专家各 1 行，补齐到 128 行是
+        # 16 倍浪费），因此按行数在两条路径间切换。
+        if x.shape[0] * topk_ids.shape[1] >= 1024:
+            out = self.grouped_experts(layer, x, topk_ids, topk_w, width)
+        else:
+            out = torch.zeros_like(x)
+            for expert in torch.unique(topk_ids).tolist():
+                rows, slot = (topk_ids == expert).nonzero(as_tuple=True)
+                gate_up = fp8_blockwise.linear(x[rows], *self.expert_slice(layer.moe_gate_up, expert))
+                act = torch.nn.functional.silu(gate_up[:, :width]) * gate_up[:, width:]
+                down = fp8_blockwise.linear(act, *self.expert_slice(layer.moe_down, expert))
+                out.index_add_(0, rows, down * topk_w[rows, slot].unsqueeze(-1).to(down.dtype))
         # 共享专家不参与路由，也不乘 routed_scaling_factor。
         hidden = torch.nn.functional.silu(fp8_blockwise.linear(x, *layer.shared_gate))
         hidden = hidden * fp8_blockwise.linear(x, *layer.shared_up)
         # 专家 down 与共享 down 都只算了本 rank 的中间维切片，合并后统一归约一次。
         return self.reduce(out + fp8_blockwise.linear(hidden, *layer.shared_down))
+
+    def grouped_experts(self, layer, x, topk_ids, topk_w, width):
+        """按专家排序后走 deep_gemm 的分组 GEMM。
+
+        实测契约（不等大分组下直接调用会得到 rel≈1.4 的错误结果）：
+        1) 行须按专家号非降序；
+        2) **每个专家组各自**对齐到 get_mk_alignment_for_contiguous_layout()，
+           只对齐总行数不够；
+        3) 激活的 block scale 必须是 float32。
+        补齐行的权重置 0 并在散回时丢弃。
+        """
+        import deep_gemm
+
+        from agent_infer.kernels import fp8_blockwise
+
+        tokens, slots = topk_ids.shape
+        experts = self.config["n_routed_experts"]
+        align = deep_gemm.get_mk_alignment_for_contiguous_layout()
+        flat = topk_ids.reshape(-1)
+        order = torch.argsort(flat)
+        counts = torch.bincount(flat, minlength=experts)
+
+        flat_weight = topk_w.reshape(-1)[order]
+        index_parts, row_parts, weight_parts = [], [], []
+        start = 0
+        for expert in range(experts):
+            real = int(counts[expert])
+            padded = (real + align - 1) // align * align
+            if padded == 0:
+                continue
+            rows = (order[start:start + real] // slots).to(torch.int64)
+            weights = flat_weight[start:start + real]
+            if padded > real:
+                pad = padded - real
+                rows = torch.cat([rows, torch.zeros(pad, dtype=rows.dtype,
+                                                    device=rows.device)])
+                weights = torch.cat([weights, torch.zeros(pad, dtype=weights.dtype,
+                                                          device=weights.device)])
+            index_parts.append(torch.full((padded,), expert, dtype=torch.int32,
+                                          device=x.device))
+            row_parts.append(rows)
+            weight_parts.append(weights)
+            start += real
+        if not index_parts:
+            return torch.zeros(tokens, self.config["hidden_size"], device=x.device,
+                               dtype=torch.bfloat16)
+        m_indices = torch.cat(index_parts)
+        rows = torch.cat(row_parts)
+        weight = torch.cat(weight_parts)
+        # 补齐行指向 token 0，其权重为 0，散回时自然不产生影响。
+        keep = weight != 0
+
+        a_fp8, a_scale = fp8_blockwise.per_token_group_quant(x[rows])
+        gate_up_w, gate_up_s = layer.moe_gate_up
+        gate_up = torch.empty(m_indices.numel(), 2 * width, device=x.device,
+                              dtype=torch.bfloat16)
+        deep_gemm.m_grouped_fp8_gemm_nt_contiguous(
+            (a_fp8, a_scale.float()), (gate_up_w, gate_up_s), gate_up, m_indices,
+            recipe=(1, BLOCK, BLOCK))
+        act = torch.nn.functional.silu(gate_up[:, :width]) * gate_up[:, width:]
+        act_fp8, act_scale = fp8_blockwise.per_token_group_quant(act)
+        down_w, down_s = layer.moe_down
+        down = torch.empty(m_indices.numel(), self.config["hidden_size"],
+                           device=x.device, dtype=torch.bfloat16)
+        deep_gemm.m_grouped_fp8_gemm_nt_contiguous(
+            (act_fp8, act_scale.float()), (down_w, down_s), down, m_indices,
+            recipe=(1, BLOCK, BLOCK))
+        out = torch.zeros(tokens, self.config["hidden_size"], device=x.device,
+                          dtype=torch.bfloat16)
+        out.index_add_(0, rows[keep], down[keep] * weight[keep].unsqueeze(-1).to(down.dtype))
+        return out
 
     @staticmethod
     def expert_slice(stack, expert):
