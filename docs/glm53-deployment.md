@@ -349,3 +349,67 @@ Python 代码）来确认每个参数的确切含义与预分配长度，再决�
 
 分组路径端到端慢的原因是它的分组构建在 Python 里遍历全部 256 个专家，而循环路径只遍历
 命中的约 8 个。**这一个瓶颈没解决，MoE 的 3x 就无法兑现**——它不在 GEMM，而在分组构建。
+
+## 十三、接手说明：未解问题的入口与下一步
+
+按"能直接开工"的标准写。所有行号基于本分支最后一次提交。
+
+### 1. MoE 分组构建的 256 次 Python 迭代（性能，收益最大）
+
+- **位置**：`glm53_model.py` 的 `grouped_experts`，`for expert in range(experts)` 循环
+- **现象**：分组路径单独测 `model.moe` 快 2~4 倍，但端到端慢近 2 倍（572 vs 1084 ms/token）。
+  差异全部来自这段 Python 循环——它遍历全部 256 个专家，而循环路径只遍历命中的约 8 个。
+- **已排除**：GEMM 本身（隔离测是快的）、散回原子性（已改成确定性散回）、
+  `int(counts[e])` 的逐次同步（已改成 `counts.tolist()`）
+- **下一步**：用 `sgl_kernel.moe_align_block_size` 在 GPU 上一次性产出排序与分组。
+  注意它**不是** vLLM 那种"传参返回三元组"的接口，而是原地填充：
+  `(topk_ids, num_experts, block_size, sorted_token_ids, expert_ids,
+    num_tokens_post_pad, cumsum_buffer, pad_sorted_token_ids)`。
+  SGLang 侧的可读参考：`sglang/kernels/ops/moe/moe_align.py:26`（薄封装）与
+  `sglang/srt/layers/mova.py:172`（真实调用点）。**关键未搞清的是三个输出缓冲的预分配
+  长度**——我用 `num_tokens*top_k + num_experts*block_size` 试过，返回的 `expert_ids`
+  首项为 -1、`cumsum` 全零，与预期不符。建议直接照抄 SGLang 调用点的分配方式。
+- **实现的注意事项**：分组后的散回要继续用"互异下标 `index_copy_` + 沿 slot 维求和"，
+  不能用 `index_add_`（重复下标走原子累加，会破坏跨进程可复现性——这一点已实测确认）。
+
+### 2. host 权重缓存 daemon 不抗客户端断连（可用性）
+
+- **位置**：`agent_infer/utils/weight_cache/host_weight_cache/server.py` 的会话线程
+- **现象**：客户端正常结束加载会话时，daemon 在工作线程抛 `ConnectionResetError` 并退出，
+  锁页内存（实测 756 GB）全部释放，之后所有 rank 报 `ConnectionRefused`。
+- **影响**：推理进程崩一次就会连带缓存 daemon，89 s 的热重载收益退回 214 s。
+- **下一步**：在每个连接的处理线程里捕获异常并只结束该会话（不是整个进程）。
+  注意本仓"禁止 try-except 兜底"的规则——这里的语义是"服务端会话级隔离"，
+  与"掩盖错误"不同，实现时应显式记录日志并保留错误计数，不要静默吞掉。
+
+### 3. PP 在线并发路径（功能）
+
+- **位置**：`tests/correctness/glm53_pp_socket_check.py`（脚本头部已标注"未通过"）
+- **现象**：两实例同时在线时 stage1 首 token 得到 715，而顺序执行（落盘传递）得到 12089
+- **已排除**（全部有实测记录）：边界数据内容（逐张量 `torch.equal` 相同）、host 缓存并发加载
+  （错开 75 秒仍错）、缓存长度（5/15/16/29/64 都正确）、JIT 缓存竞争（独立三个缓存目录仍错）、
+  层区间配置（两侧打印一致）
+- **下一步**：在 stage1 内对 `forward_layers` 的输出取哈希并与顺序版比对，把差异定位到
+  具体层。注意本机 **`dist.new_group` 切 NCCL 子组不可用**（8 卡作业里对 4-rank 子组做一次
+  `all_reduce` 即 `ncclRemoteError`），所以 PP 必须用"两个独立实例"，不能在一个作业里切子组。
+
+### 4. MTP 历史 KV 的写入时机（正确性完备性）
+
+- **位置**：`glm53_model.py` 的 `mtp_prime`
+- **现状**：已实现 prefill 时预热 `1..N-1` 位置的 KV，但位置 0 缺前驱 hidden 写不了。
+  实测预热前后接受率只差 1/14 个样本（64.3% vs 71.4%），在噪声内。
+- **下一步**：若要彻底消除，需确认训练时位置 0 的来源（可能本来就不参与），
+  或改为 draft 时把可见窗口从 1 开始。
+
+### 5. 解码 CUDA graph（性能）
+
+- **阻塞点**：`_sparse_mla` 的 `flashinfer` `plan()` 内部有 3 次阻塞 D2H，
+  且 `topk_slots`/`fill_visible` 每步重建元数据。`glm53_engine.prepare_context`
+  目前显式 `assert graph is None`。
+- **下一步**：先把元数据改为缓存在 plan 上（decode 跨页内 64 步页表不变），
+  再评估 flashinfer 的 `plan` 能否提到图外。
+
+### 6. DCP 的部署门槛（硬件）
+
+- 数值已验证（LSE 合并相对误差 6.7e-3），但 DCP 不切权重：TP4×CP2 每卡 175.9 GiB，
+  超过 H200 的 141 GiB。**需要 16 卡（TP8×CP2）才能部署。**
