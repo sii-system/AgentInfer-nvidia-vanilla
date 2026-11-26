@@ -737,6 +737,21 @@ c8 TTFT p90 6935 ms、TPOT p90 335.51 ms、prefix hit 81.6%。
   同时在线时约 4.7 s，单行 decode 约 0.285 s，说明当前 grouped MoE 和 PP 边界在
   批量 decode 下仍有数量级差距，不是单点 kernel 调参能解决。
 
+另外接入了 SGLang 实际使用的 `sgl_kernel.flash_mla.flash_mla_sparse_fwd`
+（`GLM53_FLASHMLA=1`，默认关闭）：它接受 `q [s,h,576]`、`kv [slots,1,576]`、
+`indices [s,1,topk]`，其中 absorbed value 维度必须传 `kv_lora_rank=512`，不是
+`v_head_dim=256`；LSE 为 2 底，接 DCP 合并时乘 `ln2`。组件校验（含 DCP 两路合并）
+通过，真实 c1 为：
+
+| 配置 | TTFT | TPOT | 总耗时 |
+|---|---|---|---|
+| c1 flashmla_sparse + grouped MoE | 27384 ms | 264.95 ms | 29.24 s |
+
+但 c8 不可用：8 并发 prefill 时显存到 150393585664 B，日志出现
+`expandable_segments: memory mapping failed with OOM ... free: 18 MB`，只完成 7/8。
+因此它只能是显式 A/B 路径，不能默认开启；默认仍是 FlashInfer。c8 的默认配置
+稳定结果是前面的 69.1 s / prefix 82.0% / p90 TTFT 63.3 s / p90 TPOT 4.69 s。
+
 本轮还验证并否决了一条看似可行的路径：DeepGEMM masked grouped GEMM 在小批量
 decode 下不做 128 行/专家补齐，但它要求 M 容量按 block-M=256 对齐；我们是 256 个
 专家全复制的 TP4，每层需 `[256, 256, 6144]` 级中间缓冲，实测 8 请求时显存升到

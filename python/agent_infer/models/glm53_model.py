@@ -832,10 +832,51 @@ class Glm53Model:
         out = torch.einsum("thk,hkv->thv", attn, layer.w_vc).to(torch.bfloat16)
         return self.row_linear(out.flatten(1), layer.o)
 
+    def _sparse_mla_flashmla(self, q_abs, q_pe, latent, slot_indices, slot_lens,
+                             want_lse):
+        # SGLang DSA 的 flashmla_sparse 路径：KV 是连续的 [slot, 1, 512+64]，
+        # q 拼成 [row, head, 576]，top-k 槽位作为行号直接索引该 KV。
+        from sgl_kernel.flash_mla import flash_mla_sparse_fwd
+
+        rows, _ = slot_indices.shape
+        heads = q_abs.shape[1]
+        q = torch.cat((q_abs, q_pe), dim=-1).contiguous()
+        required = 64  # Hopper flash_mla_sparse 要求 head 数按 64 对齐
+        if heads % required:
+            assert required % heads == 0, f"head 数 {heads} 无法对齐到 {required}"
+            padded = q.new_zeros((rows, required, q.shape[-1]))
+            padded[:, :heads] = q
+            q = padded
+        indices = slot_indices.to(torch.int32)
+        # kernel 的 topk 宽度要求是 128 的整数倍；生产 index_topk=2048 已满足，
+        # 缩配测试的 64 宽度需要补 -1，topk_length 会把 padding 跳过。
+        pad = (-indices.shape[1]) % 128
+        if pad:
+            indices = torch.cat(
+                (indices, torch.full((rows, pad), -1, dtype=torch.int32,
+                                     device=indices.device)), dim=1)
+        indices = indices.unsqueeze(1).contiguous()
+        # absorbed MLA 的 value 维度是 kv_lora_rank=512，不是 v_head_dim=256。
+        out, _, lse = flash_mla_sparse_fwd(
+            q=q, kv=latent.unsqueeze(1), indices=indices,
+            sm_scale=self.config["qk_head_dim"] ** -0.5,
+            d_v=self.config["kv_lora_rank"],
+            topk_length=slot_lens.to(torch.int32))
+        out = out[:, :heads]
+        if not want_lse:
+            return out
+        # FlashMLA 的 LSE 以 2 为底，DCP 的 logsumexp 合并需要自然对数。
+        import math
+
+        return out, lse[:, :heads].float() * math.log(2.0)
+
     def _sparse_mla(self, q_abs, q_pe, latent, slot_indices, slot_lens, want_lse=False):
         # 每行 query 独立成 batch：无需 gather，且头数可随 TP 切分。
         import torch as _torch
 
+        if os.environ.get("GLM53_FLASHMLA") == "1":
+            return self._sparse_mla_flashmla(q_abs, q_pe, latent, slot_indices,
+                                             slot_lens, want_lse)
         rows, k = slot_indices.shape
         lengths = slot_lens.to(_torch.int32)
         indptr = _torch.cat((_torch.zeros(1, dtype=_torch.int32, device=slot_indices.device),
