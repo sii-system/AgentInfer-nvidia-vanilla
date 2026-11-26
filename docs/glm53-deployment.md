@@ -167,7 +167,7 @@ cache_group_blocks: {glm53: 64}
 | 3 | Engine 级（真实权重 + 生成） | ` Paris. Distance from Paris to Lyon is 392 km, while flying time` |
 | 4 | MTP 投机解码 | 12 token、前向 7 次、接受率 5/6、与 greedy 逐 token 一致 |
 
-提交：`feat/glm53-serving` 分支（本地，共 41 个提交）。
+提交：`feat/glm53-support` 分支。
 
 ## 九、MoE 优化进展与解码瓶颈定位
 
@@ -439,7 +439,7 @@ Python 代码）来确认每个参数的确切含义与预分配长度，再决�
 | 4 | MTP 投机解码 | 接受率 5/6，输出与 greedy 逐 token 一致 |
 | 5 | PP2×TP4 | 两段构造正常，首个 token 12089 与 TP8 单段一致 |
 
-分支 `feat/glm53-serving`，共 60 个提交，工作树干净，全部本地。
+分支 `feat/glm53-support`，工作树干净，全部本地。
 
 ### 能力边界一览
 
