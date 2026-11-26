@@ -424,7 +424,18 @@ def check_moe_grouped(world):
     layer = build_moe_layer(cfg, world)
     tokens, hidden, width = 600, cfg["hidden_size"], cfg["moe_intermediate_size"] // world
     x = torch.randn(tokens, hidden, device="cuda", dtype=torch.bfloat16) * 0.1
-    got = model.moe(layer, x)
+    # 默认走循环路径，这里必须显式切到分组路径，否则测的不是被验证的实现。
+    import os
+
+    prev = os.environ.get("GLM53_MOE_FORCE")
+    os.environ["GLM53_MOE_FORCE"] = "grouped"
+    try:
+        got = model.moe(layer, x)
+    finally:
+        if prev is None:
+            os.environ.pop("GLM53_MOE_FORCE", None)
+        else:
+            os.environ["GLM53_MOE_FORCE"] = prev
 
     logits = torch.mm(x, layer.moe_gate.t(), out_dtype=torch.float32)
     scores = torch.sigmoid(logits)
