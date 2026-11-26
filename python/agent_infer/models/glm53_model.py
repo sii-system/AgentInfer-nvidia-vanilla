@@ -327,7 +327,10 @@ class Glm53Model:
         # 因此按展开后的行数（token 数 x top-k）在 64 处切换。
         # GLM53_MOE_FORCE 可在同一进程内强制走某条路径，便于做无噪声的 A/B。
         force = os.environ.get("GLM53_MOE_FORCE")
-        assert force in (None, "loop", "grouped", "slot"), f"未知的 GLM53_MOE_FORCE: {force}"
+        if force not in (None, "loop", "grouped", "slot"):
+            # 用 raise 而不是 assert：python -O 会剥掉 assert，导致拼错取值时静默走循环，
+            # 让标着 grouped 的 A/B 实际测的是循环。
+            raise ValueError(f"未知的 GLM53_MOE_FORCE: {force}")
         # 分组路径已改成确定性散回（互异下标 index_copy_ + 沿 slot 维求和），
         # 单独测 model.moe 时在 1~4096 行都比循环快 2~4 倍。但**端到端反而慢近 2 倍**
         # （同会话 1084 vs 578 ms/token，交换运行顺序结论不变）：它要遍历全部 256 个
@@ -406,9 +409,13 @@ class Glm53Model:
         # 否则下面 256 次 int(counts[e]) 会各触发一次 device 同步。
         order = torch.argsort(flat, stable=True)
         counts = torch.bincount(flat, minlength=experts).tolist()
+        # 下面的循环只遍历到 n_routed_experts；若 topk_ids 里出现越界专家号，
+        # 那部分贡献会永不散回、静默少算（循环路径在同样情形下会 IndexError）。
+        assert sum(counts) == tokens * slots, (
+            f"路由专家号超出 n_routed_experts: 命中总数 {sum(counts)} != {tokens * slots}")
 
         flat_weight = topk_w.reshape(-1)[order]
-        index_parts, row_parts, weight_parts, flat_parts = [], [], [], []
+        index_parts, row_parts, weight_parts, flat_parts, keep_parts = [], [], [], [], []
         start = 0
         for expert in range(experts):
             real = counts[expert]
@@ -426,6 +433,11 @@ class Glm53Model:
                 weights = torch.cat([weights, torch.zeros(pad, dtype=weights.dtype,
                                                           device=weights.device)])
             flat_parts.append(flat_index)
+            # 结构性掩码：真实行 True、补齐行 False。不依赖"补齐行权重恒为 0"，
+            # 避免与真实零权重共用一个判据（后者一旦成立会静默覆盖 token 0 的贡献）。
+            keep_parts.append(torch.cat([torch.ones(real, dtype=torch.bool, device=x.device),
+                                         torch.zeros(padded - real, dtype=torch.bool,
+                                                     device=x.device)]))
             index_parts.append(torch.full((padded,), expert, dtype=torch.int32,
                                           device=x.device))
             row_parts.append(rows)
@@ -438,8 +450,8 @@ class Glm53Model:
         rows = torch.cat(row_parts)
         weight = torch.cat(weight_parts)
         flat_index = torch.cat(flat_parts)
-        # 补齐行指向 token 0，其权重为 0，散回时自然不产生影响。
-        keep = weight != 0
+        keep = torch.cat(keep_parts)
+
 
         a_fp8, a_scale = fp8_blockwise.per_token_group_quant(x[rows])
         gate_up_w, gate_up_s = layer.moe_gate_up
