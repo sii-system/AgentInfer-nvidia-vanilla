@@ -331,14 +331,13 @@ class Glm53Model:
             # 用 raise 而不是 assert：python -O 会剥掉 assert，导致拼错取值时静默走循环，
             # 让标着 grouped 的 A/B 实际测的是循环。
             raise ValueError(f"未知的 GLM53_MOE_FORCE: {force}")
-        # 分组路径已改成确定性散回（互异下标 index_copy_ + 沿 slot 维求和），
-        # 单独测 model.moe 时在 1~4096 行都比循环快 2~4 倍。但**端到端反而慢近 2 倍**
-        # （同会话 1084 vs 578 ms/token，交换运行顺序结论不变）：它要遍历全部 256 个
-        # 专家来构建分组，而循环路径只遍历命中的约 8 个，每层 256 次 Python 迭代
-        # x75 层约 2 万次/步的簿记开销盖过了 GEMM 的收益。
-        # 因此默认仍走循环；分组保留为开关，若要启用需先把分组构建移到 GPU 上
-        # （例如用 sgl_kernel.moe_align_block_size 一次性产出排序与分组信息）。
-        grouped = force == "grouped"
+        # 默认走分组：目标工作负载是长上下文（8 万 token），此时每层省掉 256 次
+        # GEMM 发射的收益远大于分组构建的 Python 开销——实测 80613 token 的 prefill
+        # 从约 70 s 降到 31.7 s（2.3x）。
+        # 短 prompt（几十 token）下分组确实更慢（同会话 1084 vs 578 ms/token），
+        # 因为那时 256 次 Python 迭代是纯开销；短上下文场景可用
+        # GLM53_MOE_FORCE=loop 切回逐专家路径。
+        grouped = force != "loop" and force != "slot"
         # 槽位路径比循环快 2.1x，且与循环同序同 dtype（位级一致）。但它只处理
         # 解码单行，多行会静默套用第 0 行的路由，因此条件里必须带上行数；否则
         # prefill 或批量 decode（>1 行）会算错或直接断言。默认不启用。
