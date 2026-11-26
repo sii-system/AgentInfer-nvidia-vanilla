@@ -32,9 +32,6 @@ class VanillaEngine(Engine):
             else:
                 self.model = self.model_type(model_config, rank, world, group)
             self.cache_groups = self.model_type.cache_groups(config, world)
-            self.cache_pool = build_pool(config, self.cache_groups)
-            self.cache_pool.allocate()
-            self.bind_cache()
             self.workspace = torch.empty(config.get("attention_workspace_mib", 32) * 1024 ** 2,
                                          device="cuda", dtype=torch.uint8)
             self.attention = [flashinfer.BatchPrefillWithPagedKVCacheWrapper(self.workspace, "NHD", backend="fa2")
@@ -43,6 +40,10 @@ class VanillaEngine(Engine):
             for event in self.planning_done:
                 event.record()
             self.last_sampled_tokens = torch.zeros(config["max_requests"], device="cuda", dtype=torch.int64)
+            tp_group = (group if group is not None else dist.group.WORLD) if world > 1 else None
+            self.cache_pool = build_pool(config, self.cache_groups, tp_group=tp_group)
+            self.cache_pool.allocate()
+            self.bind_cache()
             self.decode_graphs = {}
             if config.get("decode_cuda_graph", True):
                 for size in range(1, config["max_batch_size"] + 1):

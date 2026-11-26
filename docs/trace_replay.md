@@ -22,6 +22,8 @@ bash scripts/run.sh --config configs/runtime.yaml --enable-trace-replay
 
 压测配置使用 `trace_path` 读取客户端本地的 JSONL，每行包含 `prompt`、`output_ids` 和可选的 `step_offsets`。客户端把轨迹装进请求体的 `replay` 字段。普通采样对照组设 `replay: false`，按相同的 prompt 和长度发送普通请求。两组可配置相同的 `temperature`、`top_p`、`top_k`。
 
+带工具调用的多轮 Agent 轨迹可以用独立客户端按录制间隔做 closed-loop 回放。 [Agentic Trace Replay Client](../python/agent_infer/utils/agentic_trace_replay_client/README.md)
+
 ## 投机后端接入
 
 支持多位置验证的后端可在同一格式里使用 `step_offsets`。
