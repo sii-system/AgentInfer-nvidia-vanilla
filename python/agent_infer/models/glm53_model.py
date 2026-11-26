@@ -327,16 +327,15 @@ class Glm53Model:
         # 因此按展开后的行数（token 数 x top-k）在 64 处切换。
         # GLM53_MOE_FORCE 可在同一进程内强制走某条路径，便于做无噪声的 A/B。
         force = os.environ.get("GLM53_MOE_FORCE")
-        flat_rows = x.shape[0] * topk_ids.shape[1]
-        # 默认统一走循环路径：实测混用分组(多行)与循环(解码)两条路径会让同一命令
-        # 连跑两次得到不同输出，而单独强制任一条路径都确定。非确定性根因未定位
-        # （已排除 argsort 同分顺序），但确定性是其它一切验证的前提，故不默启用。
+        assert force in (None, "loop", "grouped", "slot"), f"未知的 GLM53_MOE_FORCE: {force}"
+        # 默认统一走循环路径：分组路径把同一 token 的 8 项合并成一次 index_add_，
+        # 重复下标在 CUDA 上走原子累加、顺序不受代码控制，实测会导致跨进程不可复现。
+        # 确定性是其它一切验证的前提，故默认不启用。
         grouped = force == "grouped"
-        # 槽位路径比循环快 2.1x（1081 -> 516 ms/token），但实测**跨进程不可复现**：
-        # 相同命令跑两次得到不同的续写，而 loop / grouped 两条路径各自都是确定的。
-        # 已试 stable=True 未能修正，根因未定位。确定性是其它一切验证的前提，
-        # 因此默认仍走循环，槽位路径仅保留为实验开关。
-        gathered = force == "slot"
+        # 槽位路径比循环快 2.1x，且与循环同序同 dtype（位级一致）。但它只处理
+        # 解码单行，多行会静默套用第 0 行的路由，因此条件里必须带上行数；否则
+        # prefill 或批量 decode（>1 行）会算错或直接断言。默认不启用。
+        gathered = force == "slot" and x.shape[0] == 1
         if grouped:
             out = self.grouped_experts(layer, x, topk_ids, topk_w, width)
         elif gathered:
@@ -399,14 +398,16 @@ class Glm53Model:
         experts = self.config["n_routed_experts"]
         align = deep_gemm.get_mk_alignment_for_contiguous_layout()
         flat = topk_ids.reshape(-1)
-        order = torch.argsort(flat)
-        counts = torch.bincount(flat, minlength=experts)
+        # stable=True 让同分（同专家）行的相对顺序固定；counts 一次取回主机，
+        # 否则下面 256 次 int(counts[e]) 会各触发一次 device 同步。
+        order = torch.argsort(flat, stable=True)
+        counts = torch.bincount(flat, minlength=experts).tolist()
 
         flat_weight = topk_w.reshape(-1)[order]
         index_parts, row_parts, weight_parts = [], [], []
         start = 0
         for expert in range(experts):
-            real = int(counts[expert])
+            real = counts[expert]
             padded = (real + align - 1) // align * align
             if padded == 0:
                 continue
