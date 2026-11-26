@@ -319,10 +319,17 @@ class Glm53Model:
         topk_w = topk_w * c["routed_scaling_factor"]
 
         width = c["moe_intermediate_size"] // self.world
-        # deep_gemm 的分组 GEMM 要求行按专家号排序、总行数对齐 128；行数太少时
-        # 补齐的浪费会盖过收益（解码 1 行时 8 个专家各 1 行，补齐到 128 行是
-        # 16 倍浪费），因此按行数在两条路径间切换。
-        if x.shape[0] * topk_ids.shape[1] >= 1024:
+        # 分组 GEMM 要求行按专家号排序、且每个专家组各自对齐 128；行数太少时
+        # 补齐浪费会盖过收益。实测（TP8、π 8 专家、3 次平均）：
+        #   rows=1  循环 3.0 ms / 分组 5.8 ms（分组更慢）
+        #   rows=8  循环 11.3 ms / 分组 6.6 ms（1.7x）
+        #   rows≥64 循环 34~46 ms / 分组 12~16 ms（约 3x）
+        # 因此按展开后的行数（token 数 x top-k）在 64 处切换。
+        # GLM53_MOE_FORCE 可在同一进程内强制走某条路径，便于做无噪声的 A/B。
+        force = os.environ.get("GLM53_MOE_FORCE")
+        use_grouped = (force == "grouped") or (
+            force != "loop" and x.shape[0] * topk_ids.shape[1] >= 64)
+        if use_grouped:
             out = self.grouped_experts(layer, x, topk_ids, topk_w, width)
         else:
             out = torch.zeros_like(x)
