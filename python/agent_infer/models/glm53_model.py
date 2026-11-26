@@ -329,11 +329,8 @@ class Glm53Model:
         force = os.environ.get("GLM53_MOE_FORCE")
         flat_rows = x.shape[0] * topk_ids.shape[1]
         grouped = force == "grouped" or (force is None and flat_rows >= 64)
-        # 槽位路径去掉了 host 同步、保持 fp8 精度，但累加顺序与 dtype 与循环路径
-        # 不同（槽位序 + fp32 累加 vs 专家升序 + bf16 累加），单层偏差约 1.3%，
-        # 端到端仍会翻转个别 token（实测第 7 位 7148 vs 54831）。要做到逐位一致
-        # 必须按专家排序，那又引入了同步。因此只保留为实验开关。
-        gathered = force == "slot"
+        # 解码单 token：GPU 侧 argsort 保持专家升序，bf16 累加与循环路径同序同 dtype。
+        gathered = force == "slot" or (force is None and x.shape[0] == 1)
         if grouped:
             out = self.grouped_experts(layer, x, topk_ids, topk_w, width)
         elif gathered:
@@ -353,27 +350,29 @@ class Glm53Model:
         return self.reduce(out + fp8_blockwise.linear(hidden, *layer.shared_down))
 
     def slot_experts(self, layer, x, topk_ids, topk_w, width):
-        """解码单 token 路径：按 top-k 槽位逐个专家计算，全程不做 host 同步。
+        """解码单 token 路径：按**专家升序**逐个累加，但不用 host 侧排序。
 
-        逐专家循环慢在 `torch.unique(...).tolist()` 与 `nonzero(...)` 上——两者都
-        会强制同步。单 token 时每个槽位恰好对应一条 (token, expert) 关系，直接按
-        槽位索引权重即可，权重仍是 fp8、精度与循环路径一致。
+        逐专家循环慢在 `torch.unique(...).tolist()` 与 `nonzero(...)` 的同步上。
+        这里用 GPU 侧 argsort 得到升序槽位，按 Python 常量 slots 迭代、以 GPU 下标
+        取权重，既保持"专家升序 + bf16 累加"（与循环路径同序同 dtype），又不触发
+        host 同步。
         """
         from agent_infer.kernels import fp8_blockwise
 
+        assert x.shape[0] == 1, "槽位路径只处理解码单行，多行请走分组或循环路径"
         slots = topk_ids.shape[1]
-        routed = torch.zeros_like(x, dtype=torch.float32)
-        for slot in range(slots):
+        order = torch.argsort(topk_ids[0])
+        routed = torch.zeros_like(x)  # bf16，与循环路径的 index_add_ 一致
+        for pos in range(slots):
+            slot = order[pos]
             expert = topk_ids[0, slot]
             gate_up = fp8_blockwise.linear(x, layer.moe_gate_up[0][expert],
                                            layer.moe_gate_up[1][expert])
             act = torch.nn.functional.silu(gate_up[:, :width]) * gate_up[:, width:]
             down = fp8_blockwise.linear(act, layer.moe_down[0][expert],
                                         layer.moe_down[1][expert])
-            routed += down.float() * topk_w[0, slot].float().view(1, 1)
-        # 与 grouped_experts 一样只返回 routed 部分：共享专家与跨 TP 归约由调用方
-        # 统一处理，否则会重复叠加。
-        return routed.to(torch.bfloat16)
+            routed += down * topk_w[0, slot].to(down.dtype)
+        return routed
 
     def grouped_experts(self, layer, x, topk_ids, topk_w, width):
         """按专家排序后走 deep_gemm 的分组 GEMM。
