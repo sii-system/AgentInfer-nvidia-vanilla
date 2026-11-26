@@ -69,7 +69,7 @@ def main():
 
     from tokenizers import Tokenizer
 
-    tokenizer = Tokenizer.from_file(config["tokenizer"] + "/tokenizer.json")
+    tokenizer = Tokenizer.from_file(config["tokenizer"])
     prompt_ids = tokenizer.encode(args.prompt).ids
     length = len(prompt_ids) + args.tokens + 8
     caches = make_caches(model_config, length)

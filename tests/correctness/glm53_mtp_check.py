@@ -36,7 +36,7 @@ def main():
 
     from tokenizers import Tokenizer
 
-    tokenizer = Tokenizer.from_file(config["tokenizer"] + "/tokenizer.json")
+    tokenizer = Tokenizer.from_file(config["tokenizer"])
     prompt_ids = tokenizer.encode(args.prompt).ids
     history = len(prompt_ids) + args.tokens + 8
     kinds = Glm53Model.layer_kinds(c)

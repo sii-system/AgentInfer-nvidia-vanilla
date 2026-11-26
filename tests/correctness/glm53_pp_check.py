@@ -51,7 +51,7 @@ def main():
 
     from tokenizers import Tokenizer
 
-    tokenizer = Tokenizer.from_file(config["tokenizer"] + "/tokenizer.json")
+    tokenizer = Tokenizer.from_file(config["tokenizer"])
     prompt_ids = tokenizer.encode(args.prompt).ids
     rows = len(prompt_ids)
     # 缓存长度单独可调：用于判断它与 socket 版的数值差异是否相关。

@@ -152,7 +152,7 @@ def main():
     if args.prompt:
         from tokenizers import Tokenizer
 
-        tokenizer = Tokenizer.from_file(config["tokenizer"] + "/tokenizer.json")
+        tokenizer = Tokenizer.from_file(config["tokenizer"])
         prompt_ids = tokenizer.encode(args.prompt).ids
         produced = generate(engine, prompt_ids, args.tokens)
         if rank == 0:

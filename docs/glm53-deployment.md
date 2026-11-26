@@ -466,3 +466,28 @@ Python 代码）来确认每个参数的确切含义与预分配长度，再决�
 若后续要继续，唯一的已知下一步是：先用一个**最小可判定用例**确认 `moe_align_block_size`
 在真实形状（topk=8、256 专家、block=128）下的 `sorted_ids` / `expert_ids` 内容与预期
 一致（打印前若干个块比对），再谈接入——而不是继续在完整 MoE 上试。
+
+## 十六、HTTP 服务层：走到哪一步、卡在哪
+
+目标是验证"GLM-5.3 能否通过仓库自带的服务层对外提供 HTTP 服务"。`build.py` 已按
+`model_type == "glm53"` 分发到 `Glm53Engine`，所以服务层理论上自动覆盖。实测两次：
+
+1. **第一次失败：tokenizer 加载**。`api/server.py:50` 是
+   `tokenizer_dir = Path(config["tokenizer"]).parent`——即它假定配置里的 `tokenizer`
+   是**文件路径**（取 parent 当目录），而原配置给的是目录，于是它去 `bm_port/` 找文件。
+   已修正：配置改为 `.../glm5.2-fp8-tokenizer/tokenizer.json`，测试脚本同步改成直接用该路径。
+2. **第二次失败：缺少 C++ 二进制**。
+   ```text
+   FileNotFoundError: .../agent_infer/bin/infer_router
+   ```
+   服务层要拉起仓库的 C++ 路由进程 `infer_router`，而它**没有构建出来**。本机的 C++ 构建
+   只复用了 `build/native/cpp/` 里预编译的 `_scheduler.so` / `_runtime.so`；完整构建在
+   `cpp/transport/zmq.h` 处失败（缺 libzmq 开发头文件），而本机**无外网**、`uv` 也不存在，
+   无法补装。
+
+**因此 HTTP 服务层在本环境未能跑通**，卡点是 C++ 构建产物缺失，不是模型侧问题。
+Engine 与 Scheduler 本身已被 `glm53_engine_check.py` 直接驱动并验证通过（含真实权重的
+多请求批处理与前缀复用），缺的只是"HTTP → 路由 → Engine"这一段链路。
+
+若换一台能完成 C++ 构建的机器（有 libzmq 开发包与 cmake/ninja），这一项应能直接跑通，
+不需要改模型侧代码。
