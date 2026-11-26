@@ -437,3 +437,32 @@ Python 代码）来确认每个参数的确切含义与预分配长度，再决�
 | MTP | ⚠️ 正确但不划算 | 长 prompt 接受率 71.4%，端到端中性 |
 
 七轮 agent team 审查（R9/R18/R48/R55/R56/R71/R76），最后两轮未再发现正确性缺陷。
+
+## 十五、MoE 分组构建的三次失败记录（终止该方向）
+
+目标始终是同一个：绕开 `grouped_experts` 里"遍历全部 256 个专家"的 Python 循环。
+三次尝试、每次都能定位到新问题，但都没解决核心瓶颈：
+
+| # | 方案 | 结果 | 定位到的问题 |
+|---|---|---|---|
+| 1 | 直接调 `m_grouped_fp8_gemm_nt_contiguous`，只对齐总行数 | rel=1.42 | 要求**每组各自**对齐 128 |
+| 2 | `m_grouped_fp8_gemm_nt_masked`（为小 batch 设计、不补齐） | 断言 `layout.hpp:46` | 布局要求无文档，两种推测布局均不通过 |
+| 3 | `sgl_kernel.moe_align_block_size` + 分组 GEMM | rel=0.406 | 已按 SGLang benchmark 的标准分配（`cap=numel+experts*(block-1)`、短 topk 取 `numel*block`、向上取 4 的倍数、`sorted_ids` 预填哨兵、`cumsum` 长 `num_experts+1`），仍不正确，未定位 |
+
+**期间发现的一个测试漏洞**（比三次失败本身更重要）：`check_moe_grouped` 用默认路径调
+`model.moe`，而默认是循环路径，因此这条校验从来**没有真正测过分组实现**——round 62
+报告的"分组 MoE 通过校验"是假通过。已修（该 check 现在显式置
+`GLM53_MOE_FORCE=grouped`），恢复实现后真实通过。
+
+这个错误类型在本任务里出现过两次：另一次是 MTP 只验证了 `load_mtp_weights`、没验证
+装配后的 `extra_layers`，导致死代码回归被漏掉。**共性教训：验证必须走被测的那条路径。**
+
+### 该方向的终止理由
+
+- 三次尝试均失败，每次消耗 2~4 轮，期望收益递减
+- 且**默认循环路径本身就是实测最优**：端到端 572 ms/token，比分组路径（1084）快近 2 倍
+- 所以没吃到分组优化并不影响当前交付的可用性，只是失去一个理论上的优化空间
+
+若后续要继续，唯一的已知下一步是：先用一个**最小可判定用例**确认 `moe_align_block_size`
+在真实形状（topk=8、256 专家、block=128）下的 `sorted_ids` / `expert_ids` 内容与预期
+一致（打印前若干个块比对），再谈接入——而不是继续在完整 MoE 上试。
