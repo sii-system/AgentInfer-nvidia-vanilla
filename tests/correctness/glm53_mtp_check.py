@@ -69,18 +69,29 @@ def main():
         logits, hidden = model.forward(
             torch.tensor(ids, device="cuda", dtype=torch.int64), ctx,
             latent, index_k, index_scale, return_hidden=True)
-        # 只保留采样位置的 hidden，MTP 用它与下一个 token 的嵌入拼接。
-        return logits, hidden[torch.tensor(last, device="cuda", dtype=torch.int64)]
+        # 采样位置的 hidden 供 MTP 草稿使用；整段 hidden 供预热 MTP 历史 KV。
+        picked = hidden[torch.tensor(last, device="cuda", dtype=torch.int64)]
+        return logits, picked, hidden
 
     # 预填充
     prompt_positions = list(range(len(prompt_ids)))
-    logits, hidden = run_main(prompt_ids, prompt_positions, [len(prompt_ids) - 1])
+    logits, hidden, hidden_full = run_main(prompt_ids, prompt_positions,
+                                           [len(prompt_ids) - 1])
     produced.append(int(logits.argmax(-1)[0]))
+    if args.mode == "spec":
+        # 预热 MTP 层的历史 KV：不预热的话 draft 的可见窗口覆盖全历史却只能读到
+        # 全零，接受率会被人为压低。
+        prompt_ctx = make_ctx(torch.tensor(prompt_positions, device="cuda", dtype=torch.int64),
+                              [len(prompt_ids) - 1])
+        model.mtp_prime(hidden_full, torch.tensor(prompt_ids, device="cuda",
+                                                  dtype=torch.int64),
+                        prompt_ctx, latent, index_k, index_scale)
+        primed = True
     torch.cuda.synchronize()
 
     if args.mode == "greedy":
         while len(produced) < args.tokens:
-            logits, hidden = run_main(
+            logits, hidden, _ = run_main(
                 [produced[-1]], [len(prompt_ids) + len(produced) - 1], [0])
             produced.append(int(logits.argmax(-1)[0]))
         torch.cuda.synchronize()
@@ -96,7 +107,7 @@ def main():
             # 一次前向验证两行：row0 用刚采出的 token，row1 用草稿。
             ids = [produced[-1], draft]
             positions = [p_next, p_next + 1]
-            logits, hidden = run_main(ids, positions, [0, 1])
+            logits, hidden, _ = run_main(ids, positions, [0, 1])
             verified = int(logits.argmax(-1)[0])
             if verified == draft:
                 hits += 1

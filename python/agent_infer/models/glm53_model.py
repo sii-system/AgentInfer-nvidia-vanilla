@@ -446,6 +446,38 @@ class Glm53Model:
 
         return flashinfer.rmsnorm(x, weight, self.config["rms_norm_eps"])
 
+    def mtp_carry(self):
+        """MTP 层是主层之后的第 full_count 个 full 层，索引必须显式给出，
+        否则会读写主层 0 的 index-K。"""
+        kinds = self.layer_kinds(self.config)
+        return sum(1 for kind in kinds if kind == "full")
+
+    @torch.inference_mode()
+    def mtp_prime(self, hidden_all, tokens, ctx, latent, index_k, index_scale):
+        """预热 MTP 层的历史 KV。
+
+        MTP 层的输入是 cat([enorm(embed(t_{p+1})), hnorm(x_p)])，即"位置 p 的
+        主模型 hidden + 位置 p+1 的 token"共同决定位置 p+1 的那一行。因此这里用
+        位置 0..N-2 的 hidden 与位置 1..N-1 的 token 算出 N-1 行，写到位置 1..N-1。
+        位置 0 缺前驱 hidden，其 KV 行保持为零（只有一行，可忽略）。
+        """
+        assert self.mtp_layer is not None, "未加载 MTP 层"
+        rows = tokens.shape[0]
+        assert rows >= 2, "预热至少需要 2 个 token"
+        e = self.embed(tokens[1:])
+        joined = torch.cat([self.norm(e, self.mtp_layer.enorm),
+                            self.norm(hidden_all[:rows - 1], self.mtp_layer.hnorm)], dim=-1)
+        h = torch.mm(joined, self.mtp_layer.eh_proj.t(), out_dtype=torch.bfloat16)
+        positions = ctx.positions[1:]
+        prime_ctx = SimpleNamespace(
+            positions=positions, write_rows=positions.clone(),
+            pack_slots=ctx.pack_slots, ks=ctx.ks[1:], ke=ctx.ke[1:],
+            sample_rows=torch.empty(0, dtype=torch.int64, device=positions.device),
+            plan=SimpleNamespace(sample_rows=[]))
+        index = self.config["num_hidden_layers"]
+        self.forward_layers(h, prime_ctx, latent, index_k, index_scale, index, index + 1,
+                            (None, None, self.mtp_carry()))
+
     def mtp_forward(self, x_last, next_ids, ctx, latent, index_k, index_scale,
                     carry=(None, None, 0)):
         """MTP 草稿：把主模型最后一层 hidden 与下一 token 的嵌入拼接投影后，
@@ -462,8 +494,7 @@ class Glm53Model:
         # MTP 层是主层之后的第 full_count 个 full 层；传 0 会让它读写主层 0
         # 的 index-K（覆盖第 0 层已写入的行），因此这里显式给出序号。
         if carry[2] is None or carry[2] == 0:
-            kinds = self.layer_kinds(self.config)
-            carry = (None, None, sum(1 for kind in kinds if kind == "full"))
+            carry = (None, None, self.mtp_carry())
         h, _ = self.forward_layers(h, ctx, latent, index_k, index_scale, index, index + 1, carry)
         return self.lm_head_logits(self.norm(h[ctx.sample_rows], self.mtp_layer.shared_head_norm))
 
