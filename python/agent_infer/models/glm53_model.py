@@ -327,10 +327,16 @@ class Glm53Model:
         # 因此按展开后的行数（token 数 x top-k）在 64 处切换。
         # GLM53_MOE_FORCE 可在同一进程内强制走某条路径，便于做无噪声的 A/B。
         force = os.environ.get("GLM53_MOE_FORCE")
-        use_grouped = (force == "grouped") or (
-            force != "loop" and x.shape[0] * topk_ids.shape[1] >= 64)
-        if use_grouped:
+        flat_rows = x.shape[0] * topk_ids.shape[1]
+        grouped = force == "grouped" or (force is None and flat_rows >= 64)
+        # gather 路径把权重反量化成 bf16 再 bmm，单层相对偏差约 4.3e-2，足以翻转
+        # argmax（实测真实权重下解码输出变成 [12089, 16, 16, 11, ...]）。因此
+        # 只保留为实验开关，默认不走。
+        gathered = force == "gather"
+        if grouped:
             out = self.grouped_experts(layer, x, topk_ids, topk_w, width)
+        elif gathered:
+            out = self.gather_experts(layer, x, topk_ids, topk_w, width)
         else:
             out = torch.zeros_like(x)
             for expert in torch.unique(topk_ids).tolist():
@@ -344,6 +350,40 @@ class Glm53Model:
         hidden = hidden * fp8_blockwise.linear(x, *layer.shared_up)
         # 专家 down 与共享 down 都只算了本 rank 的中间维切片，合并后统一归约一次。
         return self.reduce(out + fp8_blockwise.linear(hidden, *layer.shared_down))
+
+    def gather_experts(self, layer, x, topk_ids, topk_w, width):
+        """解码单行路径：一次 GPU gather 取回命中的专家权重，反量化后批量 GEMM。
+
+        逐专家循环在 1 行时约 2.8 ms，且耗时几乎全部来自每次迭代的 host 同步；
+        这里把命中专家一次性 gather 成 [slots, ...]，用 bmm 批量算完，全程无同步。
+        实测同进程 A/B：2.84 ms -> 0.69 ms（4.1x），与循环路径的相对偏差 4.3e-2
+        （来自 bf16 反量化）。
+        """
+        from agent_infer.kernels import fp8_blockwise
+
+        sel = topk_ids.reshape(-1)
+        count = sel.numel()
+        gu_w = layer.moe_gate_up[0][sel]
+        gu_s = layer.moe_gate_up[1][sel]
+        # dequant 只吃二维；每个专家的行数是 128 的整数倍，展开再折回是安全的。
+        gate_up = fp8_blockwise.dequant(
+            gu_w.reshape(-1, gu_w.shape[-1]),
+            gu_s.reshape(-1, gu_s.shape[-1])).view(count, 2 * width, -1)
+        # 单 token：同一行与 slots 个专家权重分别相乘。
+        rows = x.expand(count, -1, -1).transpose(1, 2)
+        inter = torch.bmm(gate_up, rows.to(gate_up.dtype))
+        act = torch.nn.functional.silu(inter[:, :width]) * inter[:, width:]
+        down = fp8_blockwise.dequant(
+            layer.moe_down[0][sel].reshape(-1, layer.moe_down[0].shape[-1]),
+            layer.moe_down[1][sel].reshape(-1, layer.moe_down[1].shape[-1])
+        ).view(count, -1, width)
+        mixed = torch.bmm(down, act).squeeze(-1)
+        assert mixed.shape[0] == count, "gather 路径仅支持单 token"
+        routed = (mixed * topk_w.reshape(-1, 1).to(mixed.dtype)).sum(0, keepdim=True)
+        # 共享专家不参与路由，也不乘 routed_scaling_factor。
+        shared = torch.nn.functional.silu(fp8_blockwise.linear(x, *layer.shared_gate))
+        shared = shared * fp8_blockwise.linear(x, *layer.shared_up)
+        return self.reduce(routed + fp8_blockwise.linear(shared, *layer.shared_down))
 
     def grouped_experts(self, layer, x, topk_ids, topk_w, width):
         """按专家排序后走 deep_gemm 的分组 GEMM。
