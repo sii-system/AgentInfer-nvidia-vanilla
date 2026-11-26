@@ -21,6 +21,8 @@ def main():
     parser.add_argument("--prompt", default="The capital of France is")
     parser.add_argument("--tokens", type=int, default=12)
     parser.add_argument("--mode", choices=["greedy", "spec"], default="spec")
+    parser.add_argument("--no-prime", action="store_true",
+                        help="不预热 MTP 历史 KV，用于对比预热的影响")
     args = parser.parse_args()
 
     dist.init_process_group("nccl")
@@ -78,7 +80,7 @@ def main():
     logits, hidden, hidden_full = run_main(prompt_ids, prompt_positions,
                                            [len(prompt_ids) - 1])
     produced.append(int(logits.argmax(-1)[0]))
-    if args.mode == "spec":
+    if args.mode == "spec" and not args.no_prime:
         # 预热 MTP 层的历史 KV：不预热的话 draft 的可见窗口覆盖全历史却只能读到
         # 全零，接受率会被人为压低。
         prompt_ctx = make_ctx(torch.tensor(prompt_positions, device="cuda", dtype=torch.int64),
