@@ -328,9 +328,13 @@ class Glm53Model:
         # GLM53_MOE_FORCE 可在同一进程内强制走某条路径，便于做无噪声的 A/B。
         force = os.environ.get("GLM53_MOE_FORCE")
         assert force in (None, "loop", "grouped", "slot"), f"未知的 GLM53_MOE_FORCE: {force}"
-        # 默认统一走循环路径：分组路径把同一 token 的 8 项合并成一次 index_add_，
-        # 重复下标在 CUDA 上走原子累加、顺序不受代码控制，实测会导致跨进程不可复现。
-        # 确定性是其它一切验证的前提，故默认不启用。
+        # 分组路径已改成确定性散回（互异下标 index_copy_ + 沿 slot 维求和），
+        # 单独测 model.moe 时在 1~4096 行都比循环快 2~4 倍。但**端到端反而慢近 2 倍**
+        # （同会话 1084 vs 578 ms/token，交换运行顺序结论不变）：它要遍历全部 256 个
+        # 专家来构建分组，而循环路径只遍历命中的约 8 个，每层 256 次 Python 迭代
+        # x75 层约 2 万次/步的簿记开销盖过了 GEMM 的收益。
+        # 因此默认仍走循环；分组保留为开关，若要启用需先把分组构建移到 GPU 上
+        # （例如用 sgl_kernel.moe_align_block_size 一次性产出排序与分组信息）。
         grouped = force == "grouped"
         # 槽位路径比循环快 2.1x，且与循环同序同 dtype（位级一致）。但它只处理
         # 解码单行，多行会静默套用第 0 行的路由，因此条件里必须带上行数；否则
@@ -404,21 +408,24 @@ class Glm53Model:
         counts = torch.bincount(flat, minlength=experts).tolist()
 
         flat_weight = topk_w.reshape(-1)[order]
-        index_parts, row_parts, weight_parts = [], [], []
+        index_parts, row_parts, weight_parts, flat_parts = [], [], [], []
         start = 0
         for expert in range(experts):
             real = counts[expert]
             padded = (real + align - 1) // align * align
             if padded == 0:
                 continue
-            rows = (order[start:start + real] // slots).to(torch.int64)
+            flat_index = order[start:start + real]
+            rows = (flat_index // slots).to(torch.int64)
             weights = flat_weight[start:start + real]
             if padded > real:
                 pad = padded - real
-                rows = torch.cat([rows, torch.zeros(pad, dtype=rows.dtype,
-                                                    device=rows.device)])
+                zeros_i = torch.zeros(pad, dtype=order.dtype, device=order.device)
+                flat_index = torch.cat([flat_index, zeros_i])
+                rows = torch.cat([rows, zeros_i])
                 weights = torch.cat([weights, torch.zeros(pad, dtype=weights.dtype,
                                                           device=weights.device)])
+            flat_parts.append(flat_index)
             index_parts.append(torch.full((padded,), expert, dtype=torch.int32,
                                           device=x.device))
             row_parts.append(rows)
@@ -430,6 +437,7 @@ class Glm53Model:
         m_indices = torch.cat(index_parts)
         rows = torch.cat(row_parts)
         weight = torch.cat(weight_parts)
+        flat_index = torch.cat(flat_parts)
         # 补齐行指向 token 0，其权重为 0，散回时自然不产生影响。
         keep = weight != 0
 
@@ -448,10 +456,15 @@ class Glm53Model:
         deep_gemm.m_grouped_fp8_gemm_nt_contiguous(
             (act_fp8, act_scale.float()), (down_w, down_s), down, m_indices,
             recipe=(1, BLOCK, BLOCK))
-        out = torch.zeros(tokens, self.config["hidden_size"], device=x.device,
-                          dtype=torch.bfloat16)
-        out.index_add_(0, rows[keep], down[keep] * weight[keep].unsqueeze(-1).to(down.dtype))
-        return out
+        # 散回不能用 index_add_：同一 token 有 slots 个重复下标，CUDA 上走原子累加、
+        # 顺序不受代码控制（非 batch-invariant，跨进程不可复现）。
+        # 改为：把按专家排序的结果按互异下标放回原始 (token, slot) 位置，
+        # 再沿 slot 维求和——index_copy_ 互异下标是确定的，sum 的归约顺序也是确定的。
+        ordered = torch.zeros(tokens * slots, self.config["hidden_size"],
+                              device=x.device, dtype=torch.bfloat16)
+        ordered.index_copy_(0, flat_index[keep].to(torch.int64),
+                            down[keep] * weight[keep].unsqueeze(-1).to(down.dtype))
+        return ordered.view(tokens, slots, -1).sum(dim=1)
 
     @staticmethod
     def expert_slice(stack, expert):

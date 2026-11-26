@@ -292,3 +292,26 @@ deep_gemm / flashinfer 的 JIT 或 autotune 在选择不同的分块配置，导
 
 结论：grouped 路径**不是 batch-invariant**，同一 token 的结果依赖同批有哪些其它 token。
 若要让三条路径位级一致，只能以"逐专家分别累加"为准（循环/槽位）。
+
+## 十二、MoE 分组路径的最终结论：隔离快、端到端慢
+
+把分组路径的散回从原子 `index_add_` 改成"互异下标 `index_copy_` + 沿 slot 维求和"后，
+它变成了**确定的**（连跑两次输出相同），并且单独测 `model.moe` 仍然快 2~4 倍
+（rows=1 时 1.4 ms vs 3.2 ms）。
+
+但**端到端反而慢近 2 倍**（同一会话内、交换运行顺序各测一次均为）：
+
+| 路径 | 24 token 长 prompt |
+|---|---:|
+| 循环 | 578 / 572 ms/token |
+| 分组 | 1084 / 927 ms/token |
+
+原因是 `grouped_experts` 需要遍历**全部 256 个专家**来拼装分组与补齐信息，而循环路径用
+`torch.unique(topk_ids)` 只遍历**命中的约 8 个**：每层 256 次 Python 迭代、75 层约
+2 万次/步的簿记开销，盖过了 GEMM 本身的收益。隔离测只覆盖 `model.moe` 内的 Python
+开销，但真实运行里这部分恰好被放大。
+
+**因此默认仍走循环路径。** 要让分组路径真正可用，需要把分组构建移到 GPU 侧——
+`sgl_kernel.moe_align_block_size(topk_ids, num_experts, 128, ...)` 正是为这一步准备的
+现成算子，可一次性产出按专家排序的 token 下标与分组边界，避免 256 次 Python 迭代。
+这是后续最明确的一步优化。
