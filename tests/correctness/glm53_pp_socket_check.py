@@ -1,18 +1,3 @@
-# 当前状态：未通过，不能作为 PP 的验证依据。
-#
-# 现象：两实例同时在线时 stage1 首 token 得到 715，而顺序执行的落盘版用同一份
-# 边界数据得到 12089（与 TP8 参考一致）。已逐项排除：
-#   - 边界数据内容：stage0 落盘 + 顺序 stage1 = 12089，且 socket 收到的 payload
-#     与落盘内容逐张量 torch.equal 完全相同
-#   - host 权重缓存并发加载：两实例错开 75 秒启动仍错
-#   - 缓存长度：history=5/15/16/29/64 顺序执行均得 12089
-#   - JIT 缓存竞争：两实例使用独立 FLASHINFER_CACHE_DIR / TRITON_CACHE_DIR /
-#     DG_CACHE_DIR 仍错
-#   - 层区间配置：两侧打印均为 [41,78)
-#
-# 因此差异只存在于"两实例同时在线"这一条件本身，尚未定位到具体机制。
-# PP 的正确性目前由 glm53_pp_check.py（顺序落盘）保证。
-
 import argparse
 import io
 import pathlib
@@ -25,6 +10,7 @@ import torch.distributed as dist
 
 from agent_infer.models.glm53_model import Glm53Model
 from agent_infer.runtime.config import load
+from agent_infer.runtime.parallel import DcpPartition
 
 # PP 两段各自是独立实例（各自 torchrun 与 TP 宽度）。单作业内用 dist.new_group
 # 切 NCCL 子组在本环境不可用，最小实验即可复现 ncclRemoteError。
@@ -81,8 +67,11 @@ def main():
     start, end = (0, args.split) if args.role == "stage0" else (args.split, total_layers)
 
     started = time.monotonic()
+    dcp = DcpPartition(size=world, rank=rank,
+                       local_heads=model_config["num_attention_heads"] // world,
+                       group=dist.group.WORLD) if world > 1 else None
     model = Glm53Model(model_config, rank, world, dist.group.WORLD,
-                       start_layer=start, end_layer=end)
+                       start_layer=start, end_layer=end, dcp=dcp)
     torch.cuda.synchronize()
     if rank == 0:
         print(f"{args.role} 权重就绪 {time.monotonic() - started:.1f}s, "
@@ -146,7 +135,9 @@ def main():
             ks=torch.zeros(rows, device="cuda", dtype=torch.int32),
             ke=(positions + 1).to(torch.int32),
             sample_rows=torch.tensor(sample_rows, device="cuda", dtype=torch.int64),
-            plan=SimpleNamespace(sample_rows=sample_rows))
+            plan=SimpleNamespace(sample_rows=sample_rows),
+            # prefill 的全部 query 行走普通 TP4 attention；单 token decode 才切 DCP。
+            dcp_decode=(world > 1 and step > 0))
 
         if args.role == "stage0":
             x = model.embed(ids)
@@ -194,6 +185,10 @@ def main():
                                     dtype=torch.int32)
                 lens = torch.zeros(rows, device="cuda", dtype=torch.int32)
                 ordinal = torch.zeros(1, device="cuda", dtype=torch.int32)
+            # 段间只有 rank0 持有 TCP 连接；后半段的所有 TP rank 必须先拿到同一份
+            # hidden/top-k/lens，再执行各自的字段投影与行投影。
+            for tensor in (x, slots, lens, ordinal):
+                dist.broadcast(tensor, src=0)
             x, _ = model.forward_layers(x, ctx, latent, index_k, index_scale, start, end,
                                         (slots, lens, int(ordinal.reshape(-1)[0])))
             logits = model.lm_head_logits(model.norm(x[ctx.sample_rows], model.final_norm))

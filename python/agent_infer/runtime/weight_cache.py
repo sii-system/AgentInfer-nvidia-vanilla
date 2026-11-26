@@ -11,11 +11,11 @@ from agent_infer.utils.weight_cache.weight_cache_rpc import request
 DEFAULT_MODEL = "agent_infer.models.vanilla_model:VanillaModel"
 
 
-def deployment_key(model_type, config, world):
+def deployment_key(model_type, config, world, start_layer=0, end_layer=None):
     model = model_type.__module__ + ":" + model_type.__qualname__
     settings = dict(config)
     settings["checkpoint_path"] = str(Path(config["checkpoint_path"]).resolve())
-    identity = (model, model_type.weight_layout_version, world, settings)
+    identity = (model, model_type.weight_layout_version, world, settings, start_layer, end_layer)
     return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
 
 

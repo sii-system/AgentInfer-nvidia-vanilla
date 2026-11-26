@@ -16,6 +16,19 @@ class Glm53Engine(Engine):
 
     def __init__(self, config, rank=0, world=1, group=None):
         self.config, self.rank, self.world, self.group = config, rank, world, group
+        self.start_layer = config.get("start_layer", 0)
+        self.end_layer = config.get("end_layer", config["model_config"]["num_hidden_layers"])
+        assert 0 <= self.start_layer < self.end_layer <= config["model_config"]["num_hidden_layers"]
+        dcp_size = config.get("dcp_size", 1)
+        self.dcp = None
+        if dcp_size > 1:
+            from agent_infer.runtime.parallel import DcpPartition
+
+            assert dcp_size == world, (
+                f"DCP 位于每个 PP 段的 TP 组内，要求 dcp_size({dcp_size}) == 段内 TP({world})")
+            self.dcp = DcpPartition(dcp_size, rank,
+                                    config["model_config"]["num_attention_heads"] // world,
+                                    group)
         self.stream = torch.cuda.Stream()
         self.stream.wait_stream(torch.cuda.current_stream())
         self.weight_lease = None
@@ -25,12 +38,18 @@ class Glm53Engine(Engine):
                 from agent_infer.runtime.weight_cache import deployment_key
                 from agent_infer.utils.weight_cache.device_weight_cache.client import Lease
 
-                key = deployment_key(self.model_type, model_config, world)
+                key = deployment_key(self.model_type, model_config, world, self.start_layer,
+                                    self.end_layer)
                 self.weight_lease = Lease(address, key, rank)
                 self.model = self.model_type(model_config, rank, world, group,
-                                             weights=self.weight_lease.weights)
+                                             weights=self.weight_lease.weights, dcp=self.dcp,
+                                             start_layer=self.start_layer,
+                                             end_layer=self.end_layer)
             else:
                 self.model = self.build_model(model_config, rank, world, group)
+                self.model.dcp = self.dcp
+                self.model.start_layer = self.start_layer
+                self.model.end_layer = self.end_layer
             self.cache_groups = self.model_type.cache_groups(config, world)
             self.cache_pool = build_pool(config, self.cache_groups)
             self.cache_pool.allocate()
@@ -41,7 +60,9 @@ class Glm53Engine(Engine):
 
     def build_model(self, model_config, rank, world, group):
         # 单独成方法，便于用合成权重替换真实 checkpoint 做快速验证。
-        return self.model_type(model_config, rank, world, group)
+        return self.model_type(model_config, rank, world, group,
+                               start_layer=self.start_layer, end_layer=self.end_layer,
+                               dcp=self.dcp)
 
     def bind_cache(self):
         from agent_infer.runtime.cache import TokenMajorGmemPool
@@ -85,6 +106,10 @@ class Glm53Engine(Engine):
     def prepare_context(self, plan, graph=None):
         assert graph is None, "GLM-5.3 暂不支持 decode CUDA graph"
         ctx = SimpleNamespace(plan=plan, host=[], done=torch.cuda.Event())
+        # DCP 只接管每请求单行的 decode；chunked prefill 与 MTP target verify 的
+        # 多行 query 仍走完整 TP4 attention，避免 head 数与 q 打包语义混用。
+        spans = [b - a for a, b in zip(plan.qo_indptr, plan.qo_indptr[1:])]
+        ctx.dcp_decode = self.dcp is not None and bool(spans) and all(s == 1 for s in spans)
 
         def host(values, dtype):
             tensor = torch.tensor(values, dtype=dtype, pin_memory=True)
@@ -136,6 +161,32 @@ class Glm53Engine(Engine):
             ctx.logits = self.model.forward(tokens, ctx, self.latent, self.index_k,
                                             self.index_scale)
         return ctx
+
+    @torch.inference_mode()
+    def forward_pp(self, plan, hidden=None, carry=(None, None, 0)):
+        # PP 段只执行自己的层区间；头段返回 hidden 与 top-k carry，尾段做 LM head。
+        producer = torch.cuda.current_stream()
+        with torch.cuda.stream(self.stream):
+            self.stream.wait_stream(producer)
+            ctx = self.prepare_context(plan)
+            tokens = torch.where(ctx.tokens < 0,
+                                 self.last_sampled_tokens[ctx.sources], ctx.tokens)
+            x = (self.model.embed(tokens) if hidden is None else hidden)
+            x, carry = self.model.forward_layers(
+                x, ctx, self.latent, self.index_k, self.index_scale,
+                self.start_layer, self.end_layer, carry)
+            if self.end_layer >= self.config["model_config"]["num_hidden_layers"]:
+                rows = ctx.sample_rows
+                if rows.numel():
+                    ctx.logits = self.model.lm_head_logits(
+                        self.model.norm(x[rows], self.model.final_norm))
+                else:
+                    ctx.logits = torch.empty((0, self.config["model_config"]["vocab_size"]),
+                                             device="cuda", dtype=torch.float32)
+            else:
+                ctx.hidden = x
+            ctx.done.record()
+        return ctx, carry
 
     @torch.inference_mode()
     def sample(self, ctx):

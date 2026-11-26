@@ -34,7 +34,7 @@ class Launcher:
     def start(self, ready):
         c, ep = self.config, self.endpoints
         binaries = Path(sysconfig.get_path("platlib")) / "agent_infer/bin"
-        count = c["dp_size"] * c["tp_size"]
+        count = c["dp_size"] * c["tp_size"] * c.get("pp_size", 1)
         devices = os.environ.get("CUDA_VISIBLE_DEVICES", ",".join(map(str, range(count)))).split(",")
         devices = tuple(device for device in devices if device)
         instances = []
@@ -42,11 +42,14 @@ class Launcher:
             instance = spec.instance_id
             config = {key: value for key, value in spec.config.items() if key != "model_config"}
             config["instance_id"] = instance
-            path = Path("tmp").resolve() / f"runtime-{c['port']}-i{instance}.yaml"
+            stage = spec.config.get("pp_stage", 0)
+            path = Path("tmp").resolve() / f"runtime-{c['port']}-i{instance}-p{stage}.yaml"
             path.write_text(yaml.safe_dump(config))
             instances.append((spec, path, endpoints(config)))
+        router_instances = [item for item in instances if item[0].config.get("pp_stage", 0) == 0]
         self.spawn([str(binaries / "infer_router"), ep["router"], ep["detokenize"],
-                    str(c["max_requests"]), *[item[2]["instance"] for item in instances]], "router")
+                    str(c["max_requests"]),
+                    *[item[2]["instance"] for item in router_instances]], "router")
         for i in range(c["tokenizer_workers"]):
             self.spawn([str(binaries / "infer_tokenizer"), c["tokenizer"], ep["tokenize"], ep["router"]],
                        f"tokenizer-{i}")
@@ -55,12 +58,13 @@ class Launcher:
         for spec, path, _ in instances:
             # 后端给出完整启动命令；--config 传入每实例配置，设备按实例隔离。
             instance = spec.instance_id
+            stage = spec.config.get("pp_stage", 0)
             env = os.environ | {"CUDA_VISIBLE_DEVICES": ",".join(spec.devices)}
             self.spawn([*spec.command, "--config", str(path)],
-                       f"ranks-{instance}", env)
+                       f"ranks-{instance}-p{stage}", env)
         deadline = time.monotonic() + c["startup_timeout_s"]
         initialized = set()
-        expected = {spec.instance_id for spec, _, _ in instances}
+        expected = {spec.instance_id for spec, _, _ in router_instances}
         # 每个 Executor 汇总所属 ranks 就绪后才上报；所有实例就绪后开放 API。
         while initialized != expected:
             self.check()

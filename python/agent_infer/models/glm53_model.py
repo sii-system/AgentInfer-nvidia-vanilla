@@ -24,8 +24,11 @@ class Glm53Model:
     weight_layout_version = 2  # 2: 扁平字典新增 mtp.* 键
 
     def __init__(self, config, rank=0, world=1, group=None, weights=None,
-                 start_layer=0, end_layer=None):
+                 start_layer=0, end_layer=None, dcp=None):
         self.config, self.rank, self.world, self.group = config, rank, world, group
+        self.dcp = dcp
+        if dcp is not None:
+            assert dcp.size == world and dcp.rank == rank, "DCP rank/size 必须与本 TP 组一致"
         self.heads = config["num_attention_heads"] // world
         assert config["num_attention_heads"] % world == 0
         self.local_vocab = config["vocab_size"] // world
@@ -545,7 +548,8 @@ class Glm53Model:
             # shared 层没有 indexer 权重，沿用上一个 full 层的 top-k（可能来自上一段）。
             attn = self.check_finite(
                 f"layer{i}.attn",
-                self.mla(layer, h, q_lora, positions, latent[i], ctx.write_rows, slots, lens))
+                self.mla(layer, h, q_lora, positions, latent[i], ctx.write_rows, slots, lens,
+                         dcp_decode=getattr(ctx, "dcp_decode", False)))
             h2 = self.norm(x + attn, layer.post_norm)
             x = x + attn
             x = self.check_finite(
@@ -755,7 +759,7 @@ class Glm53Model:
         return self.norm(fp8_blockwise.linear(x_norm, *layer.q_a), layer.q_a_norm)
 
     def mla(self, layer, x_norm, q_lora, positions, latent, write_rows, slot_indices,
-            slot_lens, slot_range=None, return_pre_proj=False):
+            slot_lens, slot_range=None, return_pre_proj=False, dcp_decode=False):
         # 先把本步 KV 写进 latent 再 attend：DSA 的可见历史包含当前 token。
         # latent 的末 576 维布局是 [kv_lora 512 | rope 后的 k_pe 64]。
         from agent_infer.kernels import fp8_blockwise
@@ -775,9 +779,18 @@ class Glm53Model:
         # 吸收：q_nope 先乘 w_kc 落到 latent 空间，attention 输出再乘 w_vc 回到 v 空间。
         q_abs = torch.einsum("thd,hdk->thk", q[..., :qk_nope].to(torch.float32),
                              layer.w_kc.to(torch.float32)).to(torch.bfloat16)
-        if slot_range is not None:
-            # DCP：本 rank 只对本区间的槽位做注意力，返回 (部分输出, LSE) 供跨 rank
-            # 合并。调用方必须与其他 part 一起走 merge_dcp，不能直接当张量用。
+        if dcp_decode:
+            assert self.dcp is not None, "ctx 请求 DCP decode，但模型未配置 DcpPartition"
+            assert not slot_range, "DCP decode 不使用旧的连续 slot_range 描述"
+            slot_indices, slot_lens = self.dcp.local_public_kv(slot_indices)
+            q_abs = self.dcp.gather_q(q_abs)
+            q_pe = self.dcp.gather_q(q_pe.contiguous())
+            partial, lse = self._sparse_mla(q_abs, q_pe, latent, slot_indices,
+                                            slot_lens, want_lse=True)
+            attn = self.dcp.merge_attention(partial, lse)
+        elif slot_range is not None:
+            # 单独的数值验证接口：本 rank 只对本区间的槽位做注意力，返回 out/LSE。
+            # 生产DCP走上面的 q gather + ownership 过滤 + merge_attention。
             lo, hi = slot_range
             own = (slot_indices >= lo) & (slot_indices < hi)
             order = torch.argsort(~own, dim=1, stable=True)
@@ -788,7 +801,8 @@ class Glm53Model:
             counts = own.sum(dim=1).to(torch.int32)
             return self._sparse_mla(q_abs, q_pe.contiguous(), latent, local, counts,
                                     want_lse=True)
-        attn = self._sparse_mla(q_abs, q_pe.contiguous(), latent, slot_indices, slot_lens)
+        else:
+            attn = self._sparse_mla(q_abs, q_pe.contiguous(), latent, slot_indices, slot_lens)
         if return_pre_proj:
             return attn
         out = torch.einsum("thk,hkv->thv", attn.to(torch.float32),
@@ -820,7 +834,7 @@ class Glm53Model:
         qo_indptr = _torch.arange(rows + 1, dtype=_torch.int32, device=slot_indices.device)
         wrapper = self._mla_wrapper()
         wrapper.plan(qo_indptr=qo_indptr, kv_indptr=indptr, kv_indices=kv_indices,
-                     kv_len_arr=slot_lens.to(_torch.int32), num_heads=self.heads,
+                     kv_len_arr=slot_lens.to(_torch.int32), num_heads=q_abs.shape[1],
                      head_dim_ckv=self.config["kv_lora_rank"],
                      head_dim_kpe=self.config["qk_rope_head_dim"], page_size=1, causal=False,
                      sm_scale=self.config["qk_head_dim"] ** -0.5,

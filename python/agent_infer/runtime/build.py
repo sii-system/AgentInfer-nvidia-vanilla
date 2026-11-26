@@ -17,15 +17,37 @@ def validate_dp_tp(config):
 def build_instances(config, devices):
     validate_dp_tp(config)
     tp = config["tp_size"]
-    assert len(devices) >= config["dp_size"] * tp, "可见 GPU 数量不足 dp_size × tp_size"
+    pp = config.get("pp_size", 1)
+    assert pp in (1, 2), "当前 PP2 实现只支持两段"
+    assert len(devices) >= config["dp_size"] * tp * pp, "可见 GPU 数量不足 dp × tp × pp"
     instances = []
     for instance in range(config["dp_size"]):
-        port = config["distributed_port"] + instance
-        local = config | {"instance_id": instance, "distributed_port": port}
-        command = (sys.executable, "-m", "torch.distributed.run", "--nnodes=1",
-                   f"--nproc-per-node={tp}", f"--master-port={port}",
-                   "--module", "agent_infer.runtime.rank_worker")
-        instances.append(InstanceSpec(instance, tuple(devices[instance * tp:(instance + 1) * tp]), local, command))
+        base = instance * tp * pp
+        if pp == 1:
+            local = config | {"instance_id": instance,
+                              "distributed_port": config["distributed_port"] + instance}
+            command = (sys.executable, "-m", "torch.distributed.run", "--nnodes=1",
+                       f"--nproc-per-node={tp}",
+                       f"--master-port={local['distributed_port']}",
+                       "--module", "agent_infer.runtime.rank_worker")
+            instances.append(InstanceSpec(instance, tuple(devices[base:base + tp]),
+                                          local, command))
+        else:
+            split = config["split_layer"]
+            layers = config["model_config"]["num_hidden_layers"]
+            for stage in range(2):
+                port = config["distributed_port"] + instance * pp + stage
+                local = config | {
+                    "instance_id": instance, "pp_stage": stage, "pp_size": 2,
+                    "distributed_port": port, "pp_port": config["pp_port"],
+                    "start_layer": 0 if stage == 0 else split,
+                    "end_layer": split if stage == 0 else layers,
+                }
+                command = (sys.executable, "-m", "torch.distributed.run", "--nnodes=1",
+                           f"--nproc-per-node={tp}", f"--master-port={port}",
+                           "--module", "agent_infer.runtime.rank_worker")
+                instances.append(InstanceSpec(instance, tuple(
+                    devices[base + stage * tp:base + stage * tp + tp]), local, command))
     return instances
 
 
@@ -37,13 +59,20 @@ def build_rank(config, context):
 
     validate_dp_tp(config)
     assert context.world_size == config["tp_size"]
+    pp_stage = config.get("pp_stage", 0)
+    replay = "trace_replay" in config
+    if pp_stage == 1:
+        from agent_infer.runtime.engine.glm53_engine import Glm53Engine
+        from agent_infer.runtime.pp_bridge import PPStage1Worker
+
+        engine = Glm53Engine(config, context.rank, context.world_size, context.groups["tp"])
+        return PPStage1Worker(config, engine), None
     ep = endpoints(config)
     controller = (VanillaDPTPInstance(ep["instance"], ep["detokenize"], ep["ready"],
                                      context.instance_id, context.world_size)
                   if context.rank == 0 else RankChannel(ep["instance"], context.rank))
     if context.rank == 0:
         controller.pending_limit(config.get("pending_limit", 2))
-    replay = "trace_replay" in config
     if config["model_config"].get("model_type") == "glm53":
         from agent_infer.runtime.engine.glm53_engine import Glm53Engine
 
@@ -55,4 +84,8 @@ def build_rank(config, context):
     engine = engine_type(config, context.rank, context.world_size, context.groups["tp"])
     scheduler = engine.cache_pool.scheduler(config)
     accept = partial(engine.replay.accept, scheduler) if replay and context.rank == 0 else None
+    if pp_stage == 0 and config.get("pp_size", 1) > 1:
+        from agent_infer.runtime.pp_bridge import PPStage0Worker
+
+        return PPStage0Worker(config, context, scheduler, engine, controller), controller
     return VanillaDPTPRankWorker(context, scheduler, engine, accept), controller

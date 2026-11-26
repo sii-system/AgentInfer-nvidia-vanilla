@@ -100,7 +100,9 @@ def main():
     context = RankContext.from_environment(config)
     torch.set_num_threads(2)
     torch.cuda.set_device(context.local_rank)
-    dist.init_process_group("gloo", timeout=timedelta(minutes=5))
+    # 首次请求会触发 flashinfer/JIT 编译，可能超过5分钟；控制组等待必须覆盖
+    # 这次预热，否则尾段会在第一个段边界前被 gloo 超时杀死。
+    dist.init_process_group("gloo", timeout=timedelta(minutes=30))
     context.groups.update(control=dist.group.WORLD, tp=dist.new_group(backend="nccl"))
     worker, controller = build_rank(config, context)
 
@@ -111,10 +113,10 @@ def main():
     try:
         worker.run(controller)
     finally:
-        if context.rank == 0:
+        if controller is not None and context.rank == 0:
             controller.close()
         worker.close()
-        if context.rank != 0:
+        if controller is not None and context.rank != 0:
             controller.close()
         dist.destroy_process_group()
 
