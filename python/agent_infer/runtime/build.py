@@ -35,6 +35,17 @@ def build_instances(config, devices):
         else:
             split = config["split_layer"]
             layers = config["model_config"]["num_hidden_layers"]
+            if config.get("pp_joint", False):
+                local = config | {"instance_id": instance, "pp_size": 2,
+                                  "pp_joint": True, "split_layer": split,
+                                  "distributed_port": config["distributed_port"] + instance}
+                command = (sys.executable, "-m", "torch.distributed.run", "--nnodes=1",
+                           f"--nproc-per-node={tp * pp}",
+                           f"--master-port={local['distributed_port']}",
+                           "--module", "agent_infer.runtime.rank_worker")
+                instances.append(InstanceSpec(instance, tuple(devices[base:base + tp * pp]),
+                                              local, command))
+                continue
             for stage in range(2):
                 port = config["distributed_port"] + instance * pp + stage
                 local = config | {
@@ -60,6 +71,21 @@ def build_rank(config, context):
     validate_dp_tp(config)
     assert context.world_size == config["tp_size"]
     pp_stage = config.get("pp_stage", 0)
+    if config.get("pp_joint", False):
+        from agent_infer.runtime.engine.glm53_engine import Glm53Engine
+        from agent_infer.runtime.pp_joint import PPJointWorker
+
+        # controller 只接收路由命令；rank 间广播由 PPJointWorker 完成。
+        import torch.distributed as dist
+        ep = endpoints(config)
+        controller = (VanillaDPTPInstance(ep["instance"], ep["detokenize"], ep["ready"],
+                                         context.instance_id, 1)
+                      if dist.get_rank() == 0 else None)
+        if controller is not None:
+            controller.pending_limit(config.get("pending_limit", 2))
+        engine = Glm53Engine(config, context.rank, context.world_size, context.groups["tp"])
+        scheduler = engine.cache_pool.scheduler(config) if controller is not None else None
+        return PPJointWorker(context, scheduler, engine), controller
     replay = "trace_replay" in config
     if pp_stage == 1:
         from agent_infer.runtime.engine.glm53_engine import Glm53Engine

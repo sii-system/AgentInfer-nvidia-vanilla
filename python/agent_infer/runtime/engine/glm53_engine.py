@@ -205,7 +205,7 @@ class Glm53Engine(Engine):
 
     def commit_sampled(self, ctx, sampled):
         if self.world > 1:
-            dist.broadcast(sampled, src=0, group=self.group)
+            dist.broadcast(sampled, group_src=0, group=self.group)
         self.last_sampled_tokens.index_copy_(0, ctx.sample_slots, sampled)
 
     def wait_result(self, ctx, read=True):

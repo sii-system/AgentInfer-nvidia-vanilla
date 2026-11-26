@@ -103,7 +103,26 @@ def main():
     # 首次请求会触发 flashinfer/JIT 编译，可能超过5分钟；控制组等待必须覆盖
     # 这次预热，否则尾段会在第一个段边界前被 gloo 超时杀死。
     dist.init_process_group("gloo", timeout=timedelta(minutes=30))
-    context.groups.update(control=dist.group.WORLD, tp=dist.new_group(backend="nccl"))
+    if config.get("pp_joint", False):
+        # 与 SGLang 同构：一个 8-rank world，两段各有自己的 TP NCCL group，段间
+        # hidden 用 PP NCCL group。所有 rank 按同一顺序创建两个 TP 子组。
+        global_rank, world = context.rank, context.world_size
+        tp = config["tp_size"]
+        assert config.get("pp_size", 1) == 2 and world == tp * 2
+        gpu_group = dist.new_group(ranks=list(range(world)), backend="nccl")
+        groups = [dist.new_group(ranks=list(range(stage * tp, (stage + 1) * tp)),
+                                 backend="nccl") for stage in range(2)]
+        stage, local_rank = global_rank // tp, global_rank % tp
+        context = RankContext(context.instance_id, local_rank, context.local_rank,
+                              tp, {"control": dist.group.WORLD,
+                                   "pp": gpu_group, "tp": groups[stage]})
+        layers = config["model_config"]["num_hidden_layers"]
+        split = config["split_layer"]
+        config = config | {"pp_stage": stage,
+                           "start_layer": 0 if stage == 0 else split,
+                           "end_layer": split if stage == 0 else layers}
+    else:
+        context.groups.update(control=dist.group.WORLD, tp=dist.new_group(backend="nccl"))
     worker, controller = build_rank(config, context)
 
     def stop(signum, frame):
