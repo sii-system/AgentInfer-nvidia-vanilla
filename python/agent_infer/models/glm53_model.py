@@ -341,11 +341,12 @@ class Glm53Model:
         # 因为那时 256 次 Python 迭代是纯开销；短上下文场景可用
         # GLM53_MOE_FORCE=loop 切回逐专家路径。
         grouped = force != "loop" and force != "slot"
-        # 槽位路径比循环快 2.1x，且与循环同序同 dtype（位级一致）。但它只处理
-        # 解码单行，多行会静默套用第 0 行的路由，因此条件里必须带上行数；否则
-        # prefill 或批量 decode（>1 行）会算错或直接断言。默认不启用。
+        # 槽位路径仅用于显式 GLM53_MOE_FORCE=slot 的单行 decode；默认仍走 grouped，
+        # 与长上下文主路径一致。多行不能用槽位路径，否则会套用第0行的路由。
         gathered = force == "slot" and x.shape[0] == 1
-        if grouped:
+        if os.environ.get("GLM53_MOE_HPC") == "1":
+            out = self.hpc_experts(layer, x, topk_ids, topk_w)
+        elif grouped:
             out = self.grouped_experts(layer, x, topk_ids, topk_w, width)
         elif gathered:
             out = self.slot_experts(layer, x, topk_ids, topk_w, width)
@@ -389,6 +390,33 @@ class Glm53Model:
             routed += down * topk_w[0, slot].to(down.dtype)
         return routed
 
+    def hpc_experts(self, layer, x, topk_ids, topk_w):
+        """SGLang 生产路径：HPC-Ops blockwise FP8 fused MoE。
+
+        一个 kernel 完成 gather / grouped gate-up / SiLU-and-mul / grouped down /
+        加权归约；输入激活仍按 128 分组量化，权重直接用 checkpoint 的块 scale。
+        """
+        import hpc
+
+        from agent_infer.kernels import fp8_blockwise
+
+        def scale4(scale):
+            # HPC 要求块 scale 的最后一维按 4 对齐；真实模型是 48 和 4，已满足。
+            pad = (-scale.shape[-1]) % 4
+            if not pad:
+                return scale.contiguous()
+            padded = scale.new_zeros((*scale.shape[:-1], scale.shape[-1] + pad))
+            padded[..., :scale.shape[-1]].copy_(scale)
+            return padded
+
+        q, x_scale = fp8_blockwise.per_token_group_quant(x)
+        gate_up, gate_up_scale = layer.moe_gate_up
+        down, down_scale = layer.moe_down
+        return hpc.fuse_moe_blockwise(
+            q, x_scale, gate_up, scale4(gate_up_scale), down, scale4(down_scale),
+            topk_ids.to(torch.int32), topk_w.float(), 0,
+            self.config["n_routed_experts"])
+
     def grouped_experts(self, layer, x, topk_ids, topk_w, width):
         """按专家排序后走 deep_gemm 的分组 GEMM。
 
@@ -407,42 +435,32 @@ class Glm53Model:
         experts = self.config["n_routed_experts"]
         align = deep_gemm.get_mk_alignment_for_contiguous_layout()
         flat = topk_ids.reshape(-1)
-        # stable=True 让同分（同专家）行的相对顺序固定；counts 一次取回主机，
-        # 否则下面 256 次 int(counts[e]) 会各触发一次 device 同步。
+        # stable=True 固定同专家组内行的相对顺序；分组元数据全部在 GPU 上构造，
+        # 避免每个专家一次 Python 循环 + torch.cat 的主机同步开销。
         order = torch.argsort(flat, stable=True)
-        counts = torch.bincount(flat, minlength=experts).tolist()
-
-        flat_weight = topk_w.reshape(-1)[order]
-        index_parts, row_parts, weight_parts, flat_parts = [], [], [], []
-        start = 0
-        for expert in range(experts):
-            real = counts[expert]
-            padded = (real + align - 1) // align * align
-            if padded == 0:
-                continue
-            flat_index = order[start:start + real]
-            rows = (flat_index // slots).to(torch.int64)
-            weights = flat_weight[start:start + real]
-            if padded > real:
-                pad = padded - real
-                zeros_i = torch.zeros(pad, dtype=order.dtype, device=order.device)
-                flat_index = torch.cat([flat_index, zeros_i])
-                rows = torch.cat([rows, zeros_i])
-                weights = torch.cat([weights, torch.zeros(pad, dtype=weights.dtype,
-                                                          device=weights.device)])
-            flat_parts.append(flat_index)
-            index_parts.append(torch.full((padded,), expert, dtype=torch.int32,
-                                          device=x.device))
-            row_parts.append(rows)
-            weight_parts.append(weights)
-            start += real
-        if not index_parts:
+        counts = torch.bincount(flat, minlength=experts)
+        padded = (counts + align - 1) // align * align
+        total = int(padded.sum().item())
+        if total == 0:
             return torch.zeros(tokens, self.config["hidden_size"], device=x.device,
                                dtype=torch.bfloat16)
-        m_indices = torch.cat(index_parts)
-        rows = torch.cat(row_parts)
-        weight = torch.cat(weight_parts)
-        flat_index = torch.cat(flat_parts)
+        # 每个专家组从 padded_start 开始，真实行占据组首，尾部补零；补零行的
+        # 行号与权重都是 0，散回时由 keep 丢弃。
+        real_start = torch.cumsum(counts, 0) - counts
+        pad_start = torch.cumsum(padded, 0) - padded
+        shift = pad_start - real_start
+        rows = torch.zeros(total, dtype=torch.int64, device=x.device)
+        weight = torch.zeros(total, dtype=topk_w.dtype, device=x.device)
+        flat_index = torch.zeros(total, dtype=torch.int64, device=x.device)
+        n_real = order.numel()
+        position = (torch.arange(n_real, dtype=torch.int64, device=x.device)
+                    + shift[flat[order]])
+        rows[position] = order // slots
+        weight[position] = topk_w.reshape(-1)[order]
+        flat_index[position] = order
+        m_indices = torch.repeat_interleave(
+            torch.arange(experts, dtype=torch.int32, device=x.device), padded,
+            output_size=total)
         # 补齐行指向 token 0，其权重为 0，散回时自然不产生影响。
         keep = weight != 0
 
@@ -727,26 +745,30 @@ class Glm53Model:
                                         clean_logits=False)
 
     def topk_slots(self, logits, visible, k):
-        # 窗口外是未清理的脏值，必须先掩码；有效项保持在前、越界填 -1。
-        import flashinfer
-
         rows, columns = logits.shape
+        starts = visible[0].to(torch.int32)
+        visible_lengths = (visible[1] - starts).clamp(min=0).to(torch.int32)
+        lengths = visible_lengths.clamp(max=k)
+        if k == 2048:
+            # 与 SGLang DSA 相同的 fast_topk_v2：在 kernel 内处理每行窗口，
+            # 返回相对 row_start 的列号。真实全历史用于 top-k，clamp(k) 只限制
+            # 选中数量，不能误当成候选窗口长度。窗口外脏值不需要再 copy 整行。
+            import sgl_kernel
+            raw = sgl_kernel.fast_topk_v2(logits.contiguous(), visible_lengths,
+                                         k, row_starts=starts)
+            return torch.where(raw >= 0, raw + starts.unsqueeze(1),
+                               torch.full_like(raw, -1)), lengths
+        import flashinfer
         topk_slots = torch.full((rows, k), -1, dtype=torch.int32, device=logits.device)
-        lengths = (visible[1] - visible[0]).clamp(min=0, max=k)
-        # 候选列宽取最大 ke，不能用输出宽度截断，否则超出 k 的历史永远进不了候选。
-        take = int(visible[1].max().item())
-        # 掩码窗口必须与长度判据完全一致：两者都用 clamp 后的 lengths。
-        # 若掩码按未 clamp 的 ke 放行，可见列会比可输出槽位多出一列，
-        # 该列可能被选中再被置 -1，于是有效前缀中间出现 -1。
-        row_end = visible[0] + lengths
+        take = logits.shape[1]
+        # fallback 仅用于缩配测试的其它 top-k 取值；仍使用真实可见窗口。
+        row_end = starts + visible_lengths
         positions = torch.arange(take, device=logits.device).unsqueeze(0)
-        invalid = (positions < visible[0].unsqueeze(1)) | (positions >= row_end.unsqueeze(1))
-        masked = logits[:, :take].clone().masked_fill_(invalid, float("-inf"))
-        width = min(k, int(lengths.max().item()))
+        invalid = (positions < starts.unsqueeze(1)) | (positions >= row_end.unsqueeze(1))
+        masked = logits.clone().masked_fill_(invalid, float("-inf"))
+        width = min(k, take)
         if width == 0:
             return topk_slots, lengths
-        # 解码阶段只取可见前缀，切片本身不连续，topk 核要求连续输入。
-        assert take <= columns, f"可见窗口 {take} 超出紧凑缓冲 {columns}"
         _, picked = flashinfer.top_k(masked.contiguous(), width, sorted=True)
         picked = picked.to(torch.int32).masked_fill(picked >= row_end.unsqueeze(1), -1)
         topk_slots[:, :width] = picked
@@ -777,8 +799,10 @@ class Glm53Model:
         row = torch.cat((kv_lora, k_pe.squeeze(1)), dim=-1)
         latent[write_rows] = row
         # 吸收：q_nope 先乘 w_kc 落到 latent 空间，attention 输出再乘 w_vc 回到 v 空间。
-        q_abs = torch.einsum("thd,hdk->thk", q[..., :qk_nope].to(torch.float32),
-                             layer.w_kc.to(torch.float32)).to(torch.bfloat16)
+        # 与 SGLang MLA 对齐：w_kc/w_vc 保持 BF16，不在每次前向把权重实时
+        # 转成 fp32；吸收和回投都用 BF16 bmm/einsum，避免重复的权重带宽开销。
+        q_abs = torch.einsum("thd,hdk->thk", q[..., :qk_nope].contiguous(),
+                             layer.w_kc).to(torch.bfloat16)
         if dcp_decode:
             assert self.dcp is not None, "ctx 请求 DCP decode，但模型未配置 DcpPartition"
             assert not slot_range, "DCP decode 不使用旧的连续 slot_range 描述"
@@ -805,8 +829,7 @@ class Glm53Model:
             attn = self._sparse_mla(q_abs, q_pe.contiguous(), latent, slot_indices, slot_lens)
         if return_pre_proj:
             return attn
-        out = torch.einsum("thk,hkv->thv", attn.to(torch.float32),
-                           layer.w_vc.to(torch.float32)).to(torch.bfloat16)
+        out = torch.einsum("thk,hkv->thv", attn, layer.w_vc).to(torch.bfloat16)
         return self.row_linear(out.flatten(1), layer.o)
 
     def _sparse_mla(self, q_abs, q_pe, latent, slot_indices, slot_lens, want_lse=False):

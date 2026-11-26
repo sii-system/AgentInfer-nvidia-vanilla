@@ -20,7 +20,7 @@ struct BatchPlan {
 struct RequestSlot {
   // cursor 是已安排的输入进度，issued 是已安排采样数，inflight 是未退休计划数。
   int index = -1, cursor = 0, issued = 0, inflight = 0, priority = 0;
-  bool terminal = false;
+  bool terminal = false, prefix_matched = false, prefill_inserted = false;
   std::vector<GroupCacheState> cache_groups;
 };
 struct RuntimeRequest {

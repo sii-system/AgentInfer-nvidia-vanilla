@@ -88,8 +88,46 @@ static void priority_and_capacity() {
   assert(final.uid == "large" && final.finish_reason == "capacity");
 }
 
+static void concurrent_shared_prefix() {
+  ContinuousBatchScheduler s(64, 64, 8, 8, 64, 256, 99);
+  auto first = request("long-first", {1, 2}, 2);
+  auto second = request("long-second", {1, 2}, 1);
+  first.tokens.resize(128); second.tokens.resize(128);
+  for (int i = 0; i < 64; ++i) {
+    first.tokens[i] = second.tokens[i] = i;
+    first.tokens[i + 64] = 1000 + i;
+    second.tokens[i + 64] = 2000 + i;
+  }
+  // 两个请求在首个 prefix 完成前就进入队列，第二个仍必须命中随后写入的 prefix。
+  s.accept(pack(first)); s.accept(pack(second));
+  auto p = s.next();
+  assert(p.tokens.size() == 64 && p.tokens.front() == 0 && p.sample_slots.empty());
+  s.finish(p, {});
+  p = s.next();
+  assert(p.tokens.size() == 64 && p.tokens.front() == 1000 && p.sample_slots.size() == 1);
+  s.finish(p, {77});
+  // 第二个请求命中64 token prefix，只需计算自己的随机尾，不能从头重复计算。
+  p = s.next();
+  assert(p.positions.size() >= 2 && p.positions[1] == 64 && p.tokens[1] == 2000);
+  assert(p.positions.back() == 126);
+  s.finish(p, {88});
+  p = s.next();
+  assert(p.tokens.size() >= 1 && p.tokens.back() == 2063);
+  s.finish(p, {89});
+  bool matched = false;
+  for (const auto& bytes : s.drain()) {
+    auto output = unpack<Output>(bytes);
+    if (output.uid == "long-second" && output.finish_reason == "length") {
+      assert(output.cache_hit_tokens == 64);
+      matched = true;
+    }
+  }
+  assert(matched);
+}
+
 int main() {
   chunk_and_prefix();
   cancel_inflight();
   priority_and_capacity();
+  concurrent_shared_prefix();
 }

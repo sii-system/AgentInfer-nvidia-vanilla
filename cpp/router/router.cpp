@@ -75,16 +75,21 @@ void Router::run() {
         }
       }
     } else if (request.kind == "close") {
-      routes.at(uid).closed = true;
+      auto route = routes.find(uid);
+      // 请求可能已经完成并移除 uid；迟到的 close 是幂等清理而不是新请求。
+      if (route != routes.end()) route->second.closed = true;
     } else if (request.kind == "stop") {
-      auto& route = routes.at(uid);
-      if (!route.retired && route.instance >= 0) workers[route.instance]->send(infer::pack(request));
+      auto route = routes.find(uid);
+      if (route != routes.end() && !route->second.retired && route->second.instance >= 0)
+        workers[route->second.instance]->send(infer::pack(request));
     } else if (request.kind == "complete") {
       // 只有 detokenizer 确认 Scheduler 退休，才归还额度；HTTP 结束不代表 KV 可释放。
-      auto& route = routes.at(uid);
-      if (route.retired) throw std::logic_error("请求重复退休");
-      route.retired = true;
-      if (route.instance >= 0 && --loads[route.instance] < 0) throw std::logic_error("实例额度重复释放");
+      auto route = routes.find(uid);
+      if (route != routes.end() && !route->second.retired) {
+        route->second.retired = true;
+        if (route->second.instance >= 0 && --loads[route->second.instance] < 0)
+          throw std::logic_error("实例额度重复释放");
+      }
     } else throw std::invalid_argument("未知 Router 消息");
 
     // API close/cancel 与 detokenizer stop/complete 分别保持发送顺序，收到两侧终态后才移除 UID。

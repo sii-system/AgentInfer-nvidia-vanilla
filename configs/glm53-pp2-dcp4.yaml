@@ -1,10 +1,12 @@
 # GLM-5.3 目标拓扑 PP2 × TP4，DCP4 位于每个 PP 段的 TP4 组内，MTP 在尾段。
-# 每个 PP 段是独立 4 卡实例；生产使用两个实例的边界传输，不能依赖单个 NCCL
-# 组内的4卡子组（本机子组 collective 会报 ncclRemoteError）。
+# 默认 pp_joint=false：两段是两个独立4卡实例，段间 hidden 经 socket 边界传输。
+# pp_joint=true 保留为同8-rank作业的 NCCL 实验路径：段内 TP4 NCCL，
+# 段间 hidden 经全局 NCCL；所有 rank 必须按相同顺序创建两个 TP 子组。
 model: configs/glm53.yaml
 tokenizer: /mnt/shared-storage-user/hongwei-dev/bm_port/glm5.2-fp8-tokenizer/tokenizer.json
 dp_size: 1
 pp_size: 2
+pp_joint: false
 tp_size: 4
 dcp_size: 4
 split_layer: 41
@@ -15,9 +17,9 @@ decode_cuda_graph: false
 host: 127.0.0.1
 port: 8000
 tokenizer_workers: 2
-max_requests: 8
-max_batch_size: 4
-max_batch_tokens: 4096
+max_requests: 16
+max_batch_size: 8
+max_batch_tokens: 8192
 page_size: 64
 cache_pool: token_major
 cache_group_blocks:

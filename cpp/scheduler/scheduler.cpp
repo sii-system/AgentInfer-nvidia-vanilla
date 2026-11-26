@@ -67,9 +67,8 @@ void ContinuousBatchScheduler::accept(const std::string& bytes) {
     r.base.state = "capacity"; r.base.finished_at = now(); emit(r, {}, "capacity"); return;
   }
   int index = free_slots_.back(); free_slots_.pop_back(); r.slot.index = index;
-  // 最后一个 prompt token 必须重新计算以产生 logits，缓存匹配只覆盖它之前的整页。
-  r.slot.cursor = cache_.match(r.input_ids, r.input_ids.size() - 1, r.slot.cache_groups);
-  r.base.cache_hit_tokens = r.slot.cursor;
+  // match 延迟到首次实际调度：若较早请求刚完成同一 prefix，后来的请求就能命中，
+  // 而不是在无法复用的 accept 时机把 cursor 固化为 0。
   ids_[uid] = index; requests_[index] = std::move(request); prefill_.push_back(index);
 }
 void ContinuousBatchScheduler::release(int index) {
@@ -103,7 +102,8 @@ bool ContinuousBatchScheduler::preempt(int exclude) {
   if (victim < 0) return false;
   auto& r = *requests_[victim];
   cache_.release(r.slot.cache_groups);
-  r.slot.cursor = 0; r.slot.issued = r.base.output_ids.size();
+  r.slot.cursor = 0; r.slot.prefix_matched = false; r.slot.prefill_inserted = false;
+  r.slot.issued = r.base.output_ids.size();
   r.input_ids = r.base.request.tokens;
   r.input_ids.insert(r.input_ids.end(), r.base.output_ids.begin(), r.base.output_ids.end());
   ++r.base.preemptions; trace(r, "preempted"); r.base.state = "prefill";
@@ -119,6 +119,17 @@ bool ContinuousBatchScheduler::reserve(RuntimeRequest& r, int end) {
 BatchPlan ContinuousBatchScheduler::next() {
   BatchPlan p; p.id = ++batch_id_;
   int budget = token_budget_, decodes = 0;
+  // 共享长前缀时先完成一个 prompt，后续请求才能复用本段已完成的 KV；
+  // decode 的请求不受这个限制，保持 decode 优先调度。
+  int active_prefill = -1;
+  for (int index : prefill_) {
+    if (!requests_[index]) continue;
+    const auto& slot = requests_[index]->slot;
+    if (requests_[index]->input_ids.size() > size_t(token_budget_) &&
+        slot.cursor < int(requests_[index]->input_ids.size()) && slot.inflight) {
+      active_prefill = index; break;
+    }
+  }
   // 队列快照允许内存压力下的抢占安全地调整原队列。
   std::vector<int> candidates(extend_.begin(), extend_.end());
   candidates.insert(candidates.end(), prefill_.begin(), prefill_.end());
@@ -135,6 +146,16 @@ BatchPlan ContinuousBatchScheduler::next() {
     if (s.terminal || s.issued >= r.base.request.api.max_tokens) continue;
     if (budget == 0) break;
     bool decode = s.cursor >= int(r.input_ids.size());
+    bool long_prefill = r.input_ids.size() > size_t(token_budget_);
+    if (!decode && long_prefill && active_prefill >= 0 && active_prefill != index) continue;
+    if (!decode && !s.prefix_matched) {
+      // 最后一个 prompt token 必须重新计算以产生 logits，缓存匹配只覆盖它之前的整页。
+      s.cursor = cache_.match(r.input_ids, r.input_ids.size() - 1, s.cache_groups);
+      r.base.cache_hit_tokens = s.cursor;
+      s.prefix_matched = true;
+      decode = s.cursor >= int(r.input_ids.size());
+      if (long_prefill) active_prefill = index;
+    }
     if (decode && decodes >= max_batch_) continue;
     int n = decode ? 1 : std::min(budget, int(r.input_ids.size()) - s.cursor);
     if (n > budget) continue;
@@ -163,6 +184,11 @@ BatchPlan ContinuousBatchScheduler::next() {
     p.qo_indptr.push_back(p.tokens.size());
     cache_.append_plan(s.cache_groups, s.cursor, end, p.cache_groups);
     if (end >= int(r.input_ids.size())) {
+      // prompt 的 KV 已完成即可供同一批后续 prefill 复用，不必等整个 decode 完成。
+      if (!s.prefill_inserted) {
+        cache_.insert(r.input_ids, s.cache_groups, r.input_ids.size());
+        s.prefill_inserted = true;
+      }
       p.sample_rows.push_back(p.tokens.size() - 1);
       p.sample_slots.push_back(index);
       p.temperature.push_back(r.base.request.api.temperature);

@@ -9,7 +9,8 @@ def usage(message):
     # 用实际 token 计数，包含特殊 token，不通过可见文本长度推算。
     return {"prompt_tokens": message["prompt_tokens"],
             "completion_tokens": message["completion_tokens"],
-            "total_tokens": message["prompt_tokens"] + message["completion_tokens"]}
+            "total_tokens": message["prompt_tokens"] + message["completion_tokens"],
+            "prompt_tokens_details": {"cached_tokens": message["cache_hit_tokens"]}}
 
 
 def chunk(uid, model, created, message, chat):
