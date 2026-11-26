@@ -485,7 +485,27 @@ Python 代码）来确认每个参数的确切含义与预分配长度，再决�
    `cpp/transport/zmq.h` 处失败（缺 libzmq 开发头文件），而本机**无外网**、`uv` 也不存在，
    无法补装。
 
-**因此 HTTP 服务层在本环境未能跑通**，卡点是 C++ 构建产物缺失，不是模型侧问题。
+3. **第三次：C++ 二进制的位置**。`runtime/launcher.py:36` 用
+   `Path(sysconfig.get_path("platlib")) / "agent_infer/bin"` 定位路由进程，即
+   **venv 的 site-packages**，而不是 `PYTHONPATH` 指向的源码目录。本机 Nov 20 那次
+   构建其实已经产出了 `infer_router` / `infer_tokenizer` / `infer_detokenizer`
+   （在 `build/native/cpp/` 下），只是 CMake 的 `install` 目标从未执行。把它们复制到
+   `site-packages/agent_infer/bin/` 并加可执行位后，服务正常启动。
+
+### HTTP 服务端到端已跑通
+
+```text
+GET  /health              -> {"status":"ok"}
+GET  /v1/models           -> {"id":"GLM-5.3","owned_by":"agent-infer"}
+POST /v1/completions
+  {"model":"glm-5.3","prompt":"The capital of France is","max_tokens":16,"temperature":0}
+  -> " Paris. Distance from Paris to Lyon is 392 km, while flying time"
+     usage: prompt 5, completion 16, total 21
+```
+
+返回文本与直接驱动 Engine 的所有历史验证**逐字相同**，说明
+`HTTP -> router -> tokenizer -> scheduler -> Glm53Engine -> detokenizer -> HTTP`
+整条链路对 GLM-5.3 是通的。
 Engine 与 Scheduler 本身已被 `glm53_engine_check.py` 直接驱动并验证通过（含真实权重的
 多请求批处理与前缀复用），缺的只是"HTTP → 路由 → Engine"这一段链路。
 
