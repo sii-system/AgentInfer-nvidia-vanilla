@@ -328,9 +328,15 @@ class Glm53Model:
         # GLM53_MOE_FORCE 可在同一进程内强制走某条路径，便于做无噪声的 A/B。
         force = os.environ.get("GLM53_MOE_FORCE")
         flat_rows = x.shape[0] * topk_ids.shape[1]
-        grouped = force == "grouped" or (force is None and flat_rows >= 64)
-        # 解码单 token：GPU 侧 argsort 保持专家升序，bf16 累加与循环路径同序同 dtype。
-        gathered = force == "slot" or (force is None and x.shape[0] == 1)
+        # 默认统一走循环路径：实测混用分组(多行)与循环(解码)两条路径会让同一命令
+        # 连跑两次得到不同输出，而单独强制任一条路径都确定。非确定性根因未定位
+        # （已排除 argsort 同分顺序），但确定性是其它一切验证的前提，故不默启用。
+        grouped = force == "grouped"
+        # 槽位路径比循环快 2.1x（1081 -> 516 ms/token），但实测**跨进程不可复现**：
+        # 相同命令跑两次得到不同的续写，而 loop / grouped 两条路径各自都是确定的。
+        # 已试 stable=True 未能修正，根因未定位。确定性是其它一切验证的前提，
+        # 因此默认仍走循环，槽位路径仅保留为实验开关。
+        gathered = force == "slot"
         if grouped:
             out = self.grouped_experts(layer, x, topk_ids, topk_w, width)
         elif gathered:
@@ -361,7 +367,8 @@ class Glm53Model:
 
         assert x.shape[0] == 1, "槽位路径只处理解码单行，多行请走分组或循环路径"
         slots = topk_ids.shape[1]
-        order = torch.argsort(topk_ids[0])
+        # stable=True：同分槽位的相对顺序固定，避免累加顺序随运行变化。
+        order = torch.argsort(topk_ids[0], stable=True)
         routed = torch.zeros_like(x)  # bf16，与循环路径的 index_add_ 一致
         for pos in range(slots):
             slot = order[pos]
