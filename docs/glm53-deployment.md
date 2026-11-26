@@ -640,3 +640,81 @@ text: ' The history of the Roman Empire spans more than a thousand years. The hi
 
 数值类的判定口径统一为**端到端 token 一致**，而不是组件级相对误差——这一点在第 65/72 轮
 被反复验证过（单层 4e-2 的偏差足以翻转 argmax）。
+
+## 十九、PP2×TP4×DCP4×MTP 实测（2026-11-26）
+
+### 拓扑与运行方式
+
+8×H200 上分两段独立 4-rank 进程组：
+
+```
+stage0: GPUs 0-3, layers [0,41)  + TP4 + DCP4
+stage1: GPUs 4-7, layers [41,78) + TP4 + DCP4 + MTP(78)
+```
+
+stage0 只负责段内计算并把 hidden 送到 stage1；stage1 负责末段、lm_head 与 MTP。
+两段的 DCP 组就是各自 TP4 组的全部 4 个 rank：每张卡都持有完整 slot 表，
+但只读取 `slot % 4 == rank` 的 KV，Q 在 4 卡间 all-gather，attention 用
+log-sum-exp 合并后切回本 rank 的 16 个 head。该语义与官方 SGLang 的
+`dcp_size == tp_size` 情况一致。
+
+启动命令（远程仓库根目录）：
+
+```bash
+export PYTHONPATH=$PWD/python:$PWD/tests/correctness:$DEPS
+export LD_LIBRARY_PATH=/usr/local/nvidia/lib64:/usr/local/cuda/lib64
+export XDG_CACHE_HOME=$PWD/tmp/service-cache
+export FLASHINFER_WORKSPACE_BASE=$PWD/tmp/flashinfer-service
+$VENV/bin/python -m agent_infer.api.server \
+  --config configs/glm53-pp2-dcp4.yaml --port 8134
+```
+
+`configs/glm53-pp2-dcp4.yaml` 使用 `cache_group_blocks=4096`、`num_pages=4096`，
+权重加载后每卡约 117 GiB；HTTP 只路由到 stage0，stage1 不注册 router instance。
+
+### 正确性证据
+
+| 验证 | 结果 |
+|---|---|
+| 真实权重 PP2+DCP4 greedy 8 token | 与同拓扑参考逐 token 一致 |
+| 真实权重 PP2+DCP4+MTP spec 8 token | 与同拓扑 greedy 逐 token 一致 |
+| 真实权重 PP2+DCP4+MTP spec 16 token | 16/16 与同拓扑 greedy 一致 |
+| 前 4 token 与 TP8 参考 | 一致（`12089, 13, 31008, 504`） |
+| HTTP `/v1/completions` | `" Paris. Distance from Paris to London is"`，8 token 正常返回 |
+
+必须区分两条数值轨道：PP2+TP4+DCP4 在更长序列上与 TP8 参考从第 7 个 token 起分叉，
+原因是 4 卡 bf16 归约和 TP8 归约不是逐位等价，不是 MTP 接受/拒绝错误。MTP 的验收
+基线因此使用**同一 DCP 拓扑的 greedy 输出**，而不是 TP8 的输出；TP8 只用于前 4 token
+的语义冒烟。
+
+### 性能实测（未达到 SGLang 基线）
+
+同负载命令（`benchmark_serving.py`，ISL 81920，OSL 8，73728 共享前缀，
+seed 20261106，`request-rate=inf`）：
+
+| 并发/请求数 | TTFT | TPOT | 总耗时 |
+|---|---|---|---|
+| c1 / 1 | 50216.9 ms | 320.0 ms | 52.5 s |
+| c8 / 8 | mean 211834 ms, p90 338521 ms | mean 2633.9 ms | 369.4 s |
+
+SGLang 历史基线（同工作负载，O SL 1024 的完整 benchmark）：
+
+| 并发 | TTFT p90 | TPOT p90 | 输出吞吐 |
+|---|---|---|---|
+| c8 | 3179.87 ms | 32.04 ms | 221.20 tok/s |
+| c16 | 4891.67 ms | 47.40 ms | 306.47 tok/s |
+
+结论：**当前 AgentInfer eager 实现的 TTFT 和 TPOT 都显著高于 SGLang，不能声称性能达标。**
+两个已定位的原因：
+
+1. **PP 段边界固定开销**：c1 TPOT 320 ms 与 `glm53_pp_socket_check.py` 测到的
+   387 ms/步的串行边界同量级。段间 hidden 走 CPU socket 往返，每步都有同步与
+   Python/socket 成本；decode 的 78 层计算被这个边界放大。
+2. **并发 prefill 不共享前缀**：c8 的 8 个请求同时进入 scheduler，每个请求按
+   4096 token 分块轮转 prefill；第一个请求完成 72K 前缀之前，后面的请求已经把
+   自己的 72K 前缀算了一遍，缓存命中率为 0，TTFT 随请求数近似线性增长。
+
+这两个问题分别是通信路径和 C++ continuous-batching 调度策略问题，不是 DCP 的
+all-gather/LSE 数学问题；当前代码保留为正确性优先的实现，性能优化需要单独一轮：
+把 PP 边界改到 GPU/NCCL 或同进程 P2P，并让 scheduler 在共享前缀场景下先完成
+一个请求的 prefill、再让后续请求命中 radix/前缀缓存。
