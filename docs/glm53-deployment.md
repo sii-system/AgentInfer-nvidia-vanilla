@@ -612,3 +612,31 @@ text: ' The history of the Roman Empire spans more than a thousand years. The hi
 
 保留的过期感表述只有一处，是有意为之：MTP 短 prompt 接受率 83.3% 与长 prompt 71.4%
 并列展示，因为前者确实偏乐观、后者才接近真实负载，两者都需要让读者看到。
+
+## 十八、结论追溯表
+
+每条结论对应到可独立复核的来源。测试脚本都在 `tests/correctness/` 下，用
+`PYTHONPATH=python python <脚本>`（或 torchrun --nproc-per-node=8）运行。
+
+| 结论 | 证据 | 来源 |
+|---|---|---|
+| 权重 88.3 GiB/卡、加载 899.9 s（冷）/ 214 s（页缓存热） | `glm53_e2e.py` 打印 | 第 8 轮 |
+| 热重载 89 s（host 缓存） | host daemon `initialization_seconds=563.9`、生成总耗时 89 s | 第 21 轮 |
+| device 缓存不可行（需 176.6 GiB/卡） | daemon 启动即 `CUDA_ERROR_OUT_OF_MEMORY` + 权重/IPC 区估算 | 第 20 轮 |
+| 真实权重语义正确 | `glm53_engine_check.py --prompt "The capital of France is"` → `" Paris. Distance from Paris to Lyon is 392 km, while flying time"` | 第 8/17 轮 |
+| 两条独立路径逐 token 一致 | 裸张量 e2e 与 Engine 路输出逐 token 相同 | 第 17 轮 |
+| 前缀命中 192/200 | `glm53_engine_check.py` 打印"首次行数 200 / 第二轮 8" | 第 19 轮 |
+| 14 项组件校验 | `glm53_check.py`（块 scale、kv_b 拆分、缓存组、fp8 线性、MLA、indexer、MoE、分组 MoE、前向、PP 段切分、DCP 合并与层内切分、缩配加载） | 第 9~76 轮累计 |
+| PP2×TP4 与 TP8 逐 token 一致 | `glm53_pp_check.py --role stage0/stage1` → 首 token 12089 | 第 27 轮 |
+| PP 串行边界 387 ms/步 | `glm53_pp_socket_check.py` 打印"段边界往返均值" | 第 28 轮 |
+| DCP 合并误差 6.7e-3 | `glm53_dcp_check.py` | 第 34 轮 |
+| DCP 需 16 卡 | TP4×CP2 每卡 175.9 GiB > 141 GiB（DCP 不切权重） | 第 37 轮 |
+| MTP 接受率 71.4%（长 prompt） | `glm53_mtp_check.py --tokens 24 --mode spec` | 第 61/63 轮 |
+| MTP 端到端中性（13.4 vs 13.5 s） | 同上，同会话连续测量 | 第 63 轮 |
+| 80613 token 长上下文 77.9 s | HTTP `POST /v1/completions`，`usage.prompt_tokens=80613` | 第 84 轮 |
+| HTTP 并发/流式/一致性 | 3 并发请求正常、`stream:true` 返回 SSE、同请求两次输出相同 | 第 82 轮 |
+| 跨进程可复现（交付配置） | 同一命令连跑两次输出相同；进程内三次前向 logits 逐位相同 | 第 69/70 轮 |
+| 分组 MoE 端到端慢近 2 倍 | 同会话交换顺序各测一次：578/572 vs 1084/927 ms/token | 第 72 轮 |
+
+数值类的判定口径统一为**端到端 token 一致**，而不是组件级相对误差——这一点在第 65/72 轮
+被反复验证过（单层 4e-2 的偏差足以翻转 argmax）。
