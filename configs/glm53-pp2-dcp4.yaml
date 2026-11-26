@@ -23,7 +23,7 @@ cache_pool: token_major
 cache_group_blocks:
   # 目标负载是72K共享前缀+8K随机尾、c8/c16；4096块给两段各留出并发余量。
   glm53: 4096
-num_pages: 64
+num_pages: 4096
 attention_workspace_mib: 128
 startup_timeout_s: 1800
 ipc_dir: tmp/ipc

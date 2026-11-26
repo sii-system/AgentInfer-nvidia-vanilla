@@ -17,6 +17,13 @@ class SamplingRequest(BaseModel):
     ignore_eos: bool = False
     profile: bool = False
     priority: int = 0
+    # 兼容 OpenAI/SGLang 基准客户端的标准字段；当前采样路径不使用这些值。
+    logprobs: int | None = None
+    best_of: int | None = None
+    echo: bool = False
+    suffix: str | None = None
+    user: str | None = None
+    stream_options: dict | None = None
 
 
 class CompletionRequest(SamplingRequest):
