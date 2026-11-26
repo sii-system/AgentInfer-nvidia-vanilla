@@ -568,3 +568,18 @@ cache_group_blocks:
 
 当前配置的 64 块只适用于短上下文验证。**要跑原始工作负载必须先改这一项**——这不是代码问题，
 是配置参数，但很容易被忽略（表现是 503 而不是明确报错）。
+
+### 原始工作负载规模已实测通过
+
+把 `cache_group_blocks` 调到 1280 后重启服务，发一个约 41 万字符（80613 token）的请求：
+
+```text
+prompt_tokens 80613 | completion 16 | 总耗时 77.9 s
+text: ' The history of the Roman Empire spans more than a thousand years. The history of'
+```
+
+即**原始工作负载的 ISL 量级（8 万 token）在 8×H200 / TP8 上可以正常服务**，
+一次请求 77.9 s（含 80613 token 的 prefill 与 16 token 解码）。
+输出是对重复 prompt 的自然续写，语义正确。
+
+注：这是单请求独占的测量，不是并发吞吐；并发下需按倍数放大 `cache_group_blocks`。

@@ -17,7 +17,7 @@ page_size: 64
 # token_major：每个张量独占连续存储，DSA 才能按槽位直接取 latent 行。
 cache_pool: token_major
 cache_group_blocks:
-  glm53: 64
+  glm53: 1280   # 81920 token 单请求（1280 块 x 64）
 num_pages: 64
 attention_workspace_mib: 128
 startup_timeout_s: 1800
