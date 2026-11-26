@@ -704,17 +704,59 @@ SGLang 历史基线（同工作负载，O SL 1024 的完整 benchmark）：
 | c8 | 3179.87 ms | 32.04 ms | 221.20 tok/s |
 | c16 | 4891.67 ms | 47.40 ms | 306.47 tok/s |
 
-结论：**当前 AgentInfer eager 实现的 TTFT 和 TPOT 都显著高于 SGLang，不能声称性能达标。**
-两个已定位的原因：
+### 19.1 第 2026-11-27 轮优化后的实测（仍未达标）
 
-1. **PP 段边界固定开销**：c1 TPOT 320 ms 与 `glm53_pp_socket_check.py` 测到的
-   387 ms/步的串行边界同量级。段间 hidden 走 CPU socket 往返，每步都有同步与
-   Python/socket 成本；decode 的 78 层计算被这个边界放大。
-2. **并发 prefill 不共享前缀**：c8 的 8 个请求同时进入 scheduler，每个请求按
-   4096 token 分块轮转 prefill；第一个请求完成 72K 前缀之前，后面的请求已经把
-   自己的 72K 前缀算了一遍，缓存命中率为 0，TTFT 随请求数近似线性增长。
+本轮按 SGLang 的实现方式替换了三处热路径，并修正了并发前缀调度：
 
-这两个问题分别是通信路径和 C++ continuous-batching 调度策略问题，不是 DCP 的
-all-gather/LSE 数学问题；当前代码保留为正确性优先的实现，性能优化需要单独一轮：
-把 PP 边界改到 GPU/NCCL 或同进程 P2P，并让 scheduler 在共享前缀场景下先完成
-一个请求的 prefill、再让后续请求命中 radix/前缀缓存。
+1. DSA top-k 改用 `sgl_kernel.fast_topk_v2` 的 ragged 窗口；候选范围使用**真实历史长度**，
+   `clamp(k)` 只限制选中数量，避免以前把候选错误截到 2048。
+2. MLA 的 `w_kc/w_vc` 吸收与回投保持 BF16，不再每次前向把权重实时转 fp32。
+3. C++ scheduler 把 prefix match 延迟到首次实际调度，prompt 完成即 insert；
+   长 prefill 先完成一个再允许下一个长 prefill，避免所有请求都从 0 重算共享前缀。
+4. 可选的 HPC-Ops blockwise fused MoE（`GLM53_MOE_HPC=1`）做了 c1 A/B；
+   默认仍是 grouped 路径。
+
+同负载、同 seed 的实测：
+
+| 并发/请求数 | TTFT | TPOT | 总耗时 | prefix cache |
+|---|---|---|---|---|
+| c1 / 1（BF16 + fast top-k + grouped） | 32100.6 ms | 298.8 ms | 34.2 s | 0% |
+| c1 / 1（再加 HPC 融合 MoE） | 29647.5 ms | 284.6 ms | 31.6 s | 0% |
+| c8 / 8（BF16 + fast top-k + prefix 调度） | mean 45765 ms, **p90 63266 ms** | mean 3180 ms, **p90 4695 ms** | **69.1 s** | **82.0%** |
+
+对照物是同一工作负载的 SGLang **no-spec** 实测（历史记录，不是本次同会话 A/B）：
+c8 TTFT p90 6935 ms、TPOT p90 335.51 ms、prefix hit 81.6%。
+
+结论要拆开写：
+
+- **前缀复用已对齐 SGLang**：82.0% vs 81.6%，c8 总时长从 369.4 s 降到 69.1 s（5.3×）。
+  原始记录里 "c8 缓存命中率为 0" 的结论已经过期。
+- **仍然远未达到 SLO**：TTFT p90 63266 ms 对 5000 ms，TPOT p90 4695 ms 对 50 ms。
+  不能声称性能达标，也不能用 c8 总时长的改善替代 p90 SLO。
+- c8 的 TTFT p90 由**首个冷请求**（约 32 s）和后续请求排队决定；TPOT 在 8 路 decode
+  同时在线时约 4.7 s，单行 decode 约 0.285 s，说明当前 grouped MoE 和 PP 边界在
+  批量 decode 下仍有数量级差距，不是单点 kernel 调参能解决。
+
+本轮还验证并否决了一条看似可行的路径：DeepGEMM masked grouped GEMM 在小批量
+decode 下不做 128 行/专家补齐，但它要求 M 容量按 block-M=256 对齐；我们是 256 个
+专家全复制的 TP4，每层需 `[256, 256, 6144]` 级中间缓冲，实测 8 请求时显存升到
+140375/143771 MiB 并卡死，已移除，不能作为生产路径。要利用 masked 路径必须先做
+专家并行（每卡只放本地专家），那是结构性改动，不是本轮补丁。
+
+原始两个问题的现状：
+
+1. **PP 段边界固定开销仍未消除**。默认仍是两个独立 4-rank 实例走 CPU socket；
+   本轮在 `feat/glm53-support` 上保留了同 8-rank NCCL 的 `pp_joint` 实验路径，
+   但并发请求的侧收尾尚未跑通，因此 `pp_joint: false`，不能当生产可用。
+2. **并发前缀复用已修**。c8 的 prefix hit 从 0 提升到 82.0%，c8 总时长从 369 s
+   降到 69 s；c8 TTFT p90 仍高，是首个冷 prefill 与后续排队叠加，不是缓存命中率问题。
+
+下一步若继续追 SGLang，按收益/风险排序：
+
+1. **专家并行 + masked/本地专家 MoE**：这是让 8 路 decode 不再按 256 个全复制专家
+   膨胀、让 TPOT 进入几十毫秒量级的结构性前提；单改 kernel 无用。
+2. **decode CUDA Graph / 固定 batch 形状**：当前每 token 的 Python/内核启动开销仍
+   远高于 SGLang 的图执行。
+3. **PP 边界 NCCL 化**：先解决并发收尾和组创建，再与 socket 做同会话 A/B。
+4. **冷 prefill 的 32 s**：需要继续对照 SGLang 的 FA3/DeepGEMM bmm 与 CPU 侧编排，
+   本轮只用 fast top-k、BF16 投影和融合 MoE 把它从 50 s 降到约 30 s，仍有数量级差。
