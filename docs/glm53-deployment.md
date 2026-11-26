@@ -511,3 +511,30 @@ Engine 与 Scheduler 本身已被 `glm53_engine_check.py` 直接驱动并验证�
 
 若换一台能完成 C++ 构建的机器（有 libzmq 开发包与 cmake/ninja），这一项应能直接跑通，
 不需要改模型侧代码。
+
+### 服务层完整回归（并发 / 流式 / 一致性）
+
+| 用例 | 结果 |
+|---|---|
+| 同一请求连发两次 | 两次输出完全相同：`" Paris. Distance from Paris to Lyon is 392 km"` |
+| 并发 3 个不同 prompt | 三条都正常返回：`" Paris. Distance from Paris to Lyon is 39"` / `" a subfield of artificial intelligence that focuses on the"` / `" about the past is to live in it, and"` |
+| 流式输出 (`stream:true`) | SSE 分块正常：`data: {"id": "cmpl-...", "object": "text_completion", ...}` |
+
+结论：服务层对 GLM-5.3 的**并发批处理、流式接口、跨请求一致性**都成立，不只是"能起一个请求"。
+
+### 启动服务需要的前置
+
+```bash
+# 1) C++ 二进制要放到 venv 的 platlib 下（launcher.py 按 sysconfig 定位）
+PL=$(python -c "import sysconfig;print(sysconfig.get_path('platlib'))")
+mkdir -p "$PL/agent_infer/bin"
+cp build/native/cpp/infer_{router,tokenizer,detokenizer} "$PL/agent_infer/bin/"
+chmod +x "$PL/agent_infer/bin/"*
+
+# 2) configs/glm53-runtime.yaml 的 tokenizer 必须是【文件路径】
+#    （server.py:50 取 .parent 当目录）
+
+# 3) 启动
+PYTHONPATH=$PWD/python python -m agent_infer.api.server \
+  --config configs/glm53-runtime.yaml --port 8123 --tp-size 8
+```
