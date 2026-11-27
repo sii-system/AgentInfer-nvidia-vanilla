@@ -1,7 +1,9 @@
 #include "common/request.h"
 #include "router/router.h"
 #include <algorithm>
+#include <cstdlib>
 #include <deque>
+#include <iostream>
 #include <memory>
 #include <stdexcept>
 #include <unordered_map>
@@ -91,6 +93,13 @@ void Router::run() {
           throw std::logic_error("实例额度重复释放");
       }
     } else throw std::invalid_argument("未知 Router 消息");
+    if (std::getenv("INFER_ROUTER_TRACE")) {
+      // 并发尾请求不退休时，用它区分“router 额度/队列”与 Engine/PP 问题。
+      std::cerr << "ROUTER kind=" << request.kind << " uid=" << uid
+                << " loads=" << (loads.empty() ? -1 : loads[0])
+                << " waiting=" << waiting.size() << " routes=" << routes.size()
+                << std::endl;
+    }
 
     // API close/cancel 与 detokenizer stop/complete 分别保持发送顺序，收到两侧终态后才移除 UID。
     auto route = routes.find(uid);

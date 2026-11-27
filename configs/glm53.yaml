@@ -23,6 +23,10 @@ qk_rope_head_dim: 64
 v_head_dim: 256
 rope_theta: 8000000
 rope_interleave: true
+# 对齐 SGLang --dcp-replicate-q-proj；decode 复用 full-head Q 免做两次 all-gather。
+dcp_replicate_q_proj: true
+# 多行 DCP extend 在本机冷 prefill 上更慢，按可测开关独立保留。
+dcp_extend: false
 
 # DSA indexer
 index_topk: 2048

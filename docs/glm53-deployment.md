@@ -775,3 +775,117 @@ decode 下不做 128 行/专家补齐，但它要求 M 容量按 block-M=256 对
 3. **PP 边界 NCCL 化**：先解决并发收尾和组创建，再与 socket 做同会话 A/B。
 4. **冷 prefill 的 32 s**：需要继续对照 SGLang 的 FA3/DeepGEMM bmm 与 CPU 侧编排，
    本轮只用 fast top-k、BF16 投影和融合 MoE 把它从 50 s 降到约 30 s，仍有数量级差。
+
+### 19.2 长上下文分块、allocator 与 DCP Q replication
+
+这一组 A/B 均在 2026-11-27、同 8×H200、PP2×TP4×DCP4、seed 20261106、
+ISL 81920、OSL 8、c8 的 **8 个成功请求**上完成，用来筛选 kernel/计划，不替代
+目标 ISL 81920 + OSL 上限 1024 的 200-request 验收。
+
+修复了三个与 batch size 直接相关的问题：`_sparse_mla` 不再逐行调用
+`int(lengths[t])`；Engine 初始化后调用 `torch.cuda.empty_cache()`，归还权重加载
+遗留的 caching blocks；DSA `fp8_mqa_logits` 按 2 GiB scratch 上限切 query 行。
+后者参照 SGLang `mqa_logits_utils` 的 chunk 口径，避免混合 batch 将 8K query 与
+多个请求的完整历史同时物化。控制进程还必须完整停止，包括 `infer_router`、
+`infer_tokenizer`、`infer_detokenizer`；只停止 API/rank 会残留同一组 IPC endpoint
+的旧进程，令新旧 router 的 route/load 不一致。
+
+在隔离单套控制进程后，同负载的原始汇总为：
+
+| 路径 | TTFT p90 (ms) | TPOT p90 (ms) | 总耗时 (s) | prefix hit |
+|---|---:|---:|---:|---:|
+| FlashInfer + allocator/indexer fix | 45526.49 | 1814.14 | 49.10 | 82.03% |
+| FlashMLA + 上述修复 | 38852.72 | 1514.59 | 41.77 | 82.03% |
+| full-head Q + **DSA extend DCP** | 53546.18 | 2128.87 | 56.47 | 82.03% |
+| full-head Q + packed merge，**仅 decode DCP** | 35482.59 | 1491.87 | 38.28 | 82.03% |
+| 全 prefill/decode phase 隔离（负候选） | 44041.75 | 305.43 | 47.65 | 82.03% |
+| Q replication + **request-scoped MQA**（普通混批） | 34681.82 | 1401.47 | 37.41 | 82.03% |
+
+`isolate_decode` 的 TPOT 改善来自禁止混合大 prefill，但 TTFT 和总耗时变差，不作为默认配置。
+默认改为按 request 切出各自的 MQA 物理列：q projection 只做一次，各列段独立映射回
+原物理槽位，`packed_k` 的可见窗口减去列 origin；这不会合并不同请求的 top-k，也不改变
+shared layer 复用。row-chunk 和 request 切列均有逐位物理槽位比较。
+这一版仍只是 8-request 诊断结果，**不是 TTFT/TPOT SLO 或 200-request acceptance 通过**。
+
+因此保留 `configs/glm53.yaml` 的 `dcp_replicate_q_proj: true`，但独立设置
+`dcp_extend: false`。多行 extend 的 all-gather 输出+LSE 显著增加通信和
+float32 加权成本，不能强开。后者是数值正确但当前部署更慢的备选，不是默认路径。
+
+DCP Q replication 在加载时聚集 `q_b`、对应 FP8 block scales 和 `w_kc`，
+与 SGLang 的 `dcp-replicate-q-proj` 同构。W_vc/o_proj 还是本地 head 切分；
+merge 收到 full-head attention 后再切回本 rank。merge 把两个 BF16 重解释为一个
+int32，并把自然对数 LSE 的 FP32 bit pattern 放在同一 packed payload 中，
+一次 all-gather 替代原来的两次 collective。owned KV 为零的行显式转成
+`out=0, LSE=-inf`，不依赖 backend 的空长度返回值。
+
+验证工具与结论：
+
+- `tests/correctness/glm53_check.py`：块量化、MLA/DSA、完整前向、PP carry、DCP、
+  小模型加载全通过。
+- `tests/correctness/glm53_dcp_engine_check.py --layers 4`，真实 4 rank TP4+DCP4：
+  复制后的 q_w/q_s/w_kc 与完整权重逐位一致；full-head Q 未切 KV 的 attention 与普通
+  TP 一致；32 行 DSA extend 的相对误差约 `7e-3`；packed 与参考合并一致；非 DCP、
+  old Q-gather、Q-replicated 三条完整 decode 的 argmax 一致。
+- 真实 `glm53_pp_dcp_mtp_launch.py --mode greedy --tokens 16`：old Q-gather 与
+  Q-replicated 两条路径都产生 `12089, 13, 31008, 504, 12089, 311, 54831, 374, 220,
+  101294, 17, 13128, 11, 1393, 16293, 882`，同拓扑与 TP8 均逐 token 对齐。这里禁止
+  speculative decoding，故验收没有使用 MTP/spec。
+- MoE P1 静态计划未接入生产。相同 layer/A/B 在真实 DeepGEMM 上 T=1 为
+  0.585→0.564 ms，但 T=8 为 0.777→1.096 ms，T=32 为 1.269→3.250 ms；
+  PyTorch sync detector 另有两次残留警告，不能以“无 `.item()`”代替无同步证明。
+
+`preserve evidence` 的原始日志和本轮对照资料存于远端
+`tmp/glm53-opt/`，不把 M=1 的 microbenchmark 推广成端到端 MoE 收益。
+
+### 19.3 HPC MoE、padded-Q workspace 与 TP8 单段
+
+以下仍是 c8/8 requests 诊断，不是 200-request acceptance。输入为 ISL 81920
+（73728 shared prefix + 8192 random tail）、OSL 8、seed 20261106；禁止 speculative
+decoding。固定 `GLM53_FLASHMLA=1`、Q replication decode-only、`max_batch_tokens=8192`。
+`GLM53_MOE_HPC=1` 使用已核对的 SGLang HPC `fuse_moe_blockwise`，None 缺省不是静默
+切到该路径，启动时显式检查 HPC op 存在。
+
+| 路径 | 总时长 (s) | TTFT p90 (ms) | TPOT p90 (ms) | 总 token/s |
+|---|---:|---:|---:|---:|
+| PP2×TP4、HPC + cached padded-Q | 32.24 | 29917.01 | 1198.02 | 20326.60 |
+| **TP8×DCP8、grouped + cached Q** | 21.28 | 17733.59 | 716.57 | 30799.45 |
+| **TP8×DCP8、HPC + cached Q** | **15.01** | **13522.77** | **549.94** | **43651.30** |
+| TP8×DCP8、`max_batch_tokens=65536`（负候选） | 38.82 | 37340.14 | 548.82 | 16882.15 |
+
+关键改动：
+
+1. **去掉 PP socket 边界**。原 PP2×TP4 的段边界往返 387ms/step，不能靠微调 token
+   cap 消除。`configs/glm53-tp8-dcp8.yaml` 用完整 78 层 TP8、DCP8，不送跨实例 hidden。
+   Padded-Q 按 `(device, local/full head 数)` 缓存、仅扩容时清零，避免每层 cat + 约 600MB
+   级 zero-fill/copy；workspace 以 `inference_mode(False)` 创建，允许后续 eager 校验。
+2. **不再增大 prefill batch**。TP8 cap 65536 没改善 TPOT，反而显著恶化 TTFT/吞吐；
+   cap 32768 在 PP2 也已验证为负收益。保留 8192，c8 的最终负载不可放水或复写 token 数。
+3. **HPC MoE 有双重证据**：缩配显式逐专家参考通过；同 TP8 下 grouped 与 HPC 的真实
+   16-token 文本均为 `Paris. Distance from Paris to London is 344 km, while distance from`。
+   这只证明该条真实续写经两种 kernel 得到相同文本，不声称所有 logit 或所有 prompt
+   都 bitwise 一致。与较旧 PP2 的 Lyon 参考分开记录，不混作同拓扑“对齐”。
+4. **同口径 SGLang 历史 flow 对照仍为 TTFT p90 6935ms / TPOT p90 335.51ms**。
+   其余 2627/37.93ms 数字不是这行的同口径基准。当前 TP8 仍未达到原 SLO
+   `<5000ms / <50ms`，也没有完成 c16 或 200-request 验收。
+
+诊断取舍：SGLang `sparse_mla_q8kv8_prefill_fwd` 在实测 SM90 后端上可做 FP8 q×kv，
+但同等 8192 rows / 64 heads / top-k2048 的独立 probe 只有 **1.11x**（4.212→3.788ms），
+还需要重排/转换当前 BF16 KV，因此未用它替换现有 FlashMLA。partial-head 的 recorder
+只给 kernel/phase 统计，不生产 TTFT/TPOT verdict；原始 phase/json 与 rank0 trace 保存在
+`tmp/glm53-opt/`。
+
+### 19.4 DCP reduce-scatter 合并：组件较快，端到端暂不启用
+
+`GLM53_DCP_RS_MERGE=1` 按 SGLang `cp_lse_ag_out_rs_mla` 接入 `correct_attn_out`，只
+all-gather 很小的自然对数 LSE，再沿 head 做 BF16 reduce-scatter。共享 zero-owned-row
+预处理；packed all-gather 始终保留为默认普通路径。
+
+- 独立 TP8 probe（rows 8 / heads 64 / dim 512）相对误差 **7.52e-3**，单 merge wall
+  时间 **0.365→0.124ms（2.94x）**。
+- DCP4、DCP8 的服务环境新旧对照均通过，误差分别为 **4.717e-3 / 6.711e-3**；
+  显式调用旧 packed 方法与新环境分支，非两个相同路径自比。
+- 同一 c8/8/ISL 81920/OSL 8 的正式服务 A/B：总时长 **15.01→16.11s**、TTFT p90
+  **13522.77→13934.67ms**、TPOT p90 **549.94→712.94ms**，8/8 成功，prefix hit 82.03%。
+
+因此，不能用组件 2.94x 声称 c8 或原 SLO 改进；默认 `GLM53_DCP_RS_MERGE=0`。这个保留
+的显式实验路径便于后续 graph/特定 batch 继续分离收益，不进入当前性能基线。

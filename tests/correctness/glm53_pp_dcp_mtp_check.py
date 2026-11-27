@@ -15,9 +15,10 @@ from agent_infer.runtime.parallel import DcpPartition
 # 每个 PP 段是独立的 TP4 进程组，跨段只传 hidden 与 top-k carry。
 # 单个8卡NCCL组不能切成两个4卡子组：本机对子组做一次all_reduce即报ncclRemoteError。
 REFERENCE = [12089, 13, 31008, 504, 12089, 311, 54831, 374, 220, 101294, 17, 13128, 11, 1393, 16293, 882]
-# PP2×TP4×DCP4 自身的 greedy16 轨道，专用于对照 MTP，不混用TP8的归约结果。
-DCP_REFERENCE = [12089, 13, 31008, 504, 12089, 311, 7148, 374, 220, 101135,
-                 19, 13128, 11, 1393, 6010, 504]
+# 当前 no-spec PP2×TP4×DCP4 的真实 greedy16 轨道：
+# 2026-11-27 old Q-gather 与 Q-replicated 两条路径均逐 token 等于此列表；
+# 该列表也与 TP8 对齐。旧轨道不能覆盖本轮 MLA/DCP 的数值修复。
+DCP_REFERENCE = REFERENCE
 
 
 def recv_exact(sock, size):

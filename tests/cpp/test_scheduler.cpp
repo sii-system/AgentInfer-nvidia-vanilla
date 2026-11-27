@@ -125,9 +125,38 @@ static void concurrent_shared_prefix() {
   assert(matched);
 }
 
+static void isolate_decode_phase() {
+  auto group = std::make_shared<FullCacheGroup>(0, 64);
+  ContinuousBatchScheduler s({group}, {64}, true, 8, 8, 64, 256,
+                              std::vector<int>{99}, true);
+  s.accept(pack(request("active", std::vector<int>(128, 7), 2)));
+  auto p = s.next();
+  assert(p.tokens == std::vector<int>(64, 7));
+  s.finish(p, {});
+  p = s.next();
+  assert(p.tokens == std::vector<int>(64, 7) && p.sample_slots.size() == 1);
+  s.finish(p, {77});
+  // 前一条已进 decode，新到来的长 prefill 不能进入同一个 GPU plan。
+  s.accept(pack(request("waiting", std::vector<int>(128, 8), 2)));
+  p = s.next();
+  assert(p.tokens == std::vector<int>({-1}) && p.positions == std::vector<int>({128}));
+  s.finish(p, {88});
+  p = s.next();
+  assert(p.tokens == std::vector<int>(64, 8) && p.sample_slots.empty());
+  s.finish(p, {});
+  p = s.next();
+  assert(p.tokens == std::vector<int>(64, 8) && p.sample_slots.size() == 1);
+  s.finish(p, {89});
+  p = s.next();
+  assert(p.tokens == std::vector<int>({-1}) && p.sample_slots.size() == 1);
+  s.finish(p, {90});
+  assert(s.active() == 0);
+}
+
 int main() {
   chunk_and_prefix();
   cancel_inflight();
   priority_and_capacity();
   concurrent_shared_prefix();
+  isolate_decode_phase();
 }

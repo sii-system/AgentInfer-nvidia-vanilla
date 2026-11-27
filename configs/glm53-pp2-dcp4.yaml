@@ -13,6 +13,8 @@ split_layer: 41
 pp_port: 30410
 distributed_port: 30400
 pending_limit: 1
+# 显式保留逐相调度对照开关；MQA 按请求切列后继续使用普通混批。
+isolate_decode: false
 decode_cuda_graph: false
 host: 127.0.0.1
 port: 8000

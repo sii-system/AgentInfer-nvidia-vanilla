@@ -27,6 +27,8 @@ class Glm53Model:
                  start_layer=0, end_layer=None, dcp=None):
         self.config, self.rank, self.world, self.group = config, rank, world, group
         self.dcp = dcp
+        self.q_replicated = bool(dcp is not None and config.get(
+            "dcp_replicate_q_proj", False))
         if dcp is not None:
             assert dcp.size == world and dcp.rank == rank, "DCP rank/size 必须与本 TP 组一致"
         self.heads = config["num_attention_heads"] // world
@@ -43,6 +45,33 @@ class Glm53Model:
             # MTP 层单独加载后并入同一份扁平字典，装配时按 mtp. 前缀分流。
             # MTP 层已在 load_weights 内部一并取回，这里不再另开加载会话。
         self.bind_weights(weights)
+        if self.q_replicated:
+            self.prepare_dcp_q_replication()
+
+    def prepare_dcp_q_replication(self):
+        """加载时聚合 full-head Q 与 w_kc，DSA extend/decode 免做 Q all-gather。
+
+        与 SGLang --dcp-replicate-q-proj 相同：Q head 与 KV ownership 解耦。
+        w_vc 和 o_proj 仍保持原来的 head 切分，合并 LSE 后回本 rank head 即可。
+        """
+        import torch.distributed as dist
+
+        for layer in self.layers + [self.mtp_layer]:
+            if layer is None or not hasattr(layer, "q_b"):
+                continue
+            q_w, q_s = layer.q_b
+            q_w_parts = [torch.empty_like(q_w) for _ in range(self.world)]
+            q_s_parts = [torch.empty_like(q_s) for _ in range(self.world)]
+            k_parts = [torch.empty_like(layer.w_kc) for _ in range(self.world)]
+            dist.all_gather(q_w_parts, q_w.contiguous(), group=self.group)
+            dist.all_gather(q_s_parts, q_s.contiguous(), group=self.group)
+            dist.all_gather(k_parts, layer.w_kc.contiguous(), group=self.group)
+            # q_b/q_s 沿 checkpoint 原始输出行拼接；w_kc 的第一维就是 head。
+            layer.q_b_qrep = (torch.cat(q_w_parts, dim=0).contiguous(),
+                              torch.cat(q_s_parts, dim=0).contiguous())
+            layer.w_kc_qrep = torch.cat(k_parts, dim=0).contiguous()
+            expected_heads = self.heads * self.world
+            assert layer.w_kc_qrep.shape[0] == expected_heads, "full w_kc head 数不一致"
 
     @staticmethod
     def layer_kinds(config):
@@ -160,6 +189,17 @@ class Glm53Model:
                         weights[f"{i}.{name}.w"], weights[f"{i}.{name}.s"] = value
                     else:
                         weights[f"{i}.{name}"] = value
+                if os.environ.get("GLM53_WEIGHT_TRACE") and (i % 4 == 0 or i + 1 == stop):
+                    storage_bytes = lambda value: value.numel() * value.element_size()
+                    largest = max((value for _, value in weights.items()
+                                   if torch.is_tensor(value)), key=storage_bytes)
+                    print(
+                        f"GLM53WEIGHT rank={rank} device={torch.cuda.current_device()} layer={i} "
+                        f"end={stop} moe_width={moe_width} dtype={largest.dtype} "
+                        f"elements={largest.numel()} bytes={storage_bytes(largest)} "
+                        f"storage={largest.untyped_storage().nbytes()} "
+                        f"allocated={torch.cuda.memory_allocated() / 1024**3:.2f}GiB "
+                        f"reserved={torch.cuda.memory_reserved() / 1024**3:.2f}GiB", flush=True)
                 assert len(entry) >= 9, f"层 {i} 权重项过少"
             # 完整加载时顺带取 MTP 层，与主层共用同一个加载会话。
             # __init__ 会把 end_layer 传成 num_hidden_layers（不是 None），
@@ -556,12 +596,8 @@ class Glm53Model:
                                    ctx.write_rows)
                 packed_k = index_k[full][ctx.pack_slots]
                 packed_scale = index_scale[full][ctx.pack_slots]
-                logits = self.check_finite(
-                    f"layer{i}.index_logits",
-                    self.score_index(layer, h, q_lora, positions, packed_k, packed_scale,
-                                     visible))
-                raw, lens = self.topk_slots(logits, visible, c["index_topk"])
-                slots = torch.where(raw >= 0, ctx.pack_slots[raw.clamp(min=0)], raw)
+                slots, lens = self.index_topk_for_context(
+                    layer, h, q_lora, positions, packed_k, packed_scale, visible, ctx)
                 full += 1
             # shared 层没有 indexer 权重，沿用上一个 full 层的 top-k（可能来自上一段）。
             attn = self.check_finite(
@@ -574,6 +610,12 @@ class Glm53Model:
                 f"layer{i}.mlp",
                 x + (self.dense_mlp(layer, h2) if i < c["first_k_dense_replace"]
                      else self.moe(layer, h2)))
+            if os.environ.get("GLM53_MEM_TRACE") and i in (start, end - 1):
+                rank = (torch.distributed.get_rank() if torch.distributed.is_initialized() else 0)
+                if rank == 0:
+                    print(f"GLM53MEM layer={i} rows={x.shape[0]} "
+                          f"allocated={torch.cuda.memory_allocated() / 1024 ** 2:.1f} "
+                          f"reserved={torch.cuda.memory_reserved() / 1024 ** 2:.1f}", flush=True)
         return x, (slots, lens, full)
 
     @torch.inference_mode()
@@ -710,7 +752,7 @@ class Glm53Model:
         index_k[write_rows] = k_fp8
         index_scale[write_rows] = k_scale.squeeze(-1)
 
-    def score_index(self, layer, x_norm, q_lora, positions, packed_k, packed_scale, visible):
+    def index_projection(self, layer, x_norm, q_lora, positions):
         # 三个缩放因子缺一不可：头门控的 n_heads**-0.5、softmax 的 head_dim**-0.5、q 的反量化 scale。
         from agent_infer.kernels import fp8_blockwise
 
@@ -723,9 +765,85 @@ class Glm53Model:
         gate = torch.mm(x_norm, layer.index_weights_proj.t(), out_dtype=torch.float32)
         # 头门控权重把 q 的 per-(token,head) 反量化 scale 一并折入。
         weights = gate * (n_heads ** -0.5) * q_scale.view(-1, n_heads) * (head_dim ** -0.5)
+        return q_fp8.view(-1, n_heads, head_dim), weights.contiguous()
+
+    def score_index(self, layer, x_norm, q_lora, positions, packed_k, packed_scale, visible):
+        q_fp8, weights = self.index_projection(layer, x_norm, q_lora, positions)
         ks, ke = visible
-        return self._mqa_logits(q_fp8.view(-1, n_heads, head_dim), packed_k, packed_scale,
-                                weights.contiguous(), ks, ke)
+        return self._mqa_logits(q_fp8, packed_k, packed_scale, weights, ks, ke)
+
+    def index_topk_for_context(self, layer, x_norm, q_lora, positions, packed_k,
+                               packed_scale, visible, ctx):
+        """混合 plan 时按 request 切出其物理列，避免预填吃其它 decode 的历史。
+
+        公共 packed_k 是多个请求的页表拼接。将全体 query 打到这张公共宽表上，
+        每个 prefill 行会重复计算其它 decode 请求的 81920 个列。这里用已有的
+        request_indptr 与 pack_starts 取回自己的连续列段，可见窗口相应减去列 origin。
+        纯 decode 仍走原来的单 kernel 路径，query projection 始终只计算一次。
+        """
+        projection = self.index_projection(layer, x_norm, q_lora, positions)
+        request_indptr = getattr(ctx, "request_indptr", None)
+        pack_starts = getattr(ctx, "pack_starts", None)
+        has_prefill = (request_indptr is not None
+                       and any(b - a > 1 for a, b in zip(request_indptr, request_indptr[1:])))
+        if not has_prefill:
+            return self.index_topk(layer, x_norm, q_lora, positions, packed_k, packed_scale,
+                                   visible, ctx.pack_slots, projection=projection)
+        assert len(pack_starts) == len(request_indptr), "请求行数与页表分组不匹配"
+        q_fp8, weights = projection
+        slot_parts, lens_parts = [], []
+        for request, (row_begin, row_end) in enumerate(zip(request_indptr, request_indptr[1:])):
+            column_begin, column_end = pack_starts[request:request + 2]
+            relative_visible = (ctx.ks[row_begin:row_end] - column_begin,
+                                ctx.ke[row_begin:row_end] - column_begin)
+            slots, lens = self.index_topk(
+                layer, None, None, positions[row_begin:row_end],
+                packed_k[column_begin:column_end], packed_scale[column_begin:column_end],
+                relative_visible, ctx.pack_slots[column_begin:column_end],
+                projection=(q_fp8[row_begin:row_end], weights[row_begin:row_end]))
+            slot_parts.append(slots)
+            lens_parts.append(lens)
+        return torch.cat(slot_parts, dim=0), torch.cat(lens_parts, dim=0)
+
+    def index_topk(self, layer, x_norm, q_lora, positions, packed_k, packed_scale,
+                   visible, pack_slots, projection=None, row_budget_bytes=None):
+        """DSA indexer 打分 + top-k；fp32 logits 超过预算时按 query 行分块。
+
+        SGLang 的 mqa_logits_utils 对同一矩阵也做行切分。混合 batch 里
+        rows×packed_slots 可达 20 GB 级，整块物化会把 decode 工作区挤到 OOM。
+        这里只切 logits 的行，不改可见窗口、top-k 集合或行顺序；每块独立
+        选 top-k 后再按行拼接，因此在行维上与原实现逐行等价。
+        """
+        if projection is None:
+            projection = self.index_projection(layer, x_norm, q_lora, positions)
+        q_fp8, weights = projection
+        rows, columns = q_fp8.shape[0], packed_k.shape[0]
+        k = self.config["index_topk"]
+        # DeepGEMM 的 logits 行 stride 按 256 列对齐；预算是给这块 fp32 scratch
+        # 的硬上限，不查询 free memory，避免每个 layer 一次 host 同步。
+        row_bytes = -(-columns // 256) * 256 * 4
+        budget = 2 * 1024 ** 3 if row_budget_bytes is None else row_budget_bytes
+        if rows * row_bytes <= budget:
+            logits = self._mqa_logits(q_fp8, packed_k, packed_scale, weights,
+                                      visible[0], visible[1])
+            return self._slots_from_logits(logits, visible, pack_slots, k)
+        max_rows = max(1, budget // max(row_bytes, 1))
+        slot_parts, lens_parts = [], []
+        for begin in range(0, rows, max_rows):
+            end = min(begin + max_rows, rows)
+            logits = self._mqa_logits(q_fp8[begin:end], packed_k, packed_scale,
+                                      weights[begin:end], visible[0][begin:end],
+                                      visible[1][begin:end])
+            slots, lens = self._slots_from_logits(logits, (
+                visible[0][begin:end], visible[1][begin:end]), pack_slots, k)
+            slot_parts.append(slots)
+            lens_parts.append(lens)
+        return torch.cat(slot_parts, dim=0), torch.cat(lens_parts, dim=0)
+
+    def _slots_from_logits(self, logits, visible, pack_slots, k):
+        raw, lens = self.topk_slots(logits, visible, k)
+        # raw 是 packed 列号；转回物理槽位。-1 padding 保持 -1。
+        return torch.where(raw >= 0, pack_slots[raw.clamp(min=0)], raw), lens
 
     def rope_tail(self, x, positions, rope_dim):
         # RoPE 只作用在最前面的 rope_dim 维，其余维度原样保留。
@@ -786,11 +904,14 @@ class Glm53Model:
         # latent 的末 576 维布局是 [kv_lora 512 | rope 后的 k_pe 64]。
         from agent_infer.kernels import fp8_blockwise
 
-        heads = self.heads
+        q_replicate = dcp_decode and self.q_replicated
+        q_weight = getattr(layer, "q_b_qrep", None) if q_replicate else layer.q_b
+        assert q_weight is not None, "DCP full-head projection 未安装 q_b_qrep"
+        heads = self.heads * self.world if q_replicate else self.heads
         qk_nope = self.config["qk_nope_head_dim"]
         rope_dim = self.config["qk_rope_head_dim"]
         c = self.config
-        q = fp8_blockwise.linear(q_lora, *layer.q_b).view(-1, heads, qk_nope + rope_dim)
+        q = fp8_blockwise.linear(q_lora, *q_weight).view(-1, heads, qk_nope + rope_dim)
         kv_a = fp8_blockwise.linear(x_norm, *layer.kv_a)
         kv_lora = self.norm(kv_a[:, :c["kv_lora_rank"]].contiguous(), layer.kv_a_norm)
         k_pe = kv_a[:, c["kv_lora_rank"]:].unsqueeze(1)
@@ -801,17 +922,19 @@ class Glm53Model:
         # 吸收：q_nope 先乘 w_kc 落到 latent 空间，attention 输出再乘 w_vc 回到 v 空间。
         # 与 SGLang MLA 对齐：w_kc/w_vc 保持 BF16，不在每次前向把权重实时
         # 转成 fp32；吸收和回投都用 BF16 bmm/einsum，避免重复的权重带宽开销。
-        q_abs = torch.einsum("thd,hdk->thk", q[..., :qk_nope].contiguous(),
-                             layer.w_kc).to(torch.bfloat16)
+        w_kc = getattr(layer, "w_kc_qrep", None) if q_replicate else layer.w_kc
+        assert w_kc is not None, "DCP full-head projection 未安装 w_kc_qrep"
+        q_abs = torch.einsum("thd,hdk->thk", q[..., :qk_nope].contiguous(), w_kc).to(torch.bfloat16)
         if dcp_decode:
             assert self.dcp is not None, "ctx 请求 DCP decode，但模型未配置 DcpPartition"
             assert not slot_range, "DCP decode 不使用旧的连续 slot_range 描述"
             slot_indices, slot_lens = self.dcp.local_public_kv(slot_indices)
-            q_abs = self.dcp.gather_q(q_abs)
-            q_pe = self.dcp.gather_q(q_pe.contiguous())
+            if not q_replicate:
+                q_abs = self.dcp.gather_q(q_abs)
+                q_pe = self.dcp.gather_q(q_pe.contiguous())
             partial, lse = self._sparse_mla(q_abs, q_pe, latent, slot_indices,
                                             slot_lens, want_lse=True)
-            attn = self.dcp.merge_attention(partial, lse)
+            attn = self.dcp.merge_attention(partial, lse, slot_lens)
         elif slot_range is not None:
             # 单独的数值验证接口：本 rank 只对本区间的槽位做注意力，返回 out/LSE。
             # 生产DCP走上面的 q gather + ownership 过滤 + merge_attention。
@@ -840,13 +963,26 @@ class Glm53Model:
 
         rows, _ = slot_indices.shape
         heads = q_abs.shape[1]
-        q = torch.cat((q_abs, q_pe), dim=-1).contiguous()
         required = 64  # Hopper flash_mla_sparse 要求 head 数按 64 对齐
-        if heads % required:
-            assert required % heads == 0, f"head 数 {heads} 无法对齐到 {required}"
-            padded = q.new_zeros((rows, required, q.shape[-1]))
-            padded[:, :heads] = q
-            q = padded
+        assert heads <= required and required % heads == 0, f"head 数 {heads} 无法对齐到 {required}"
+        # padded head 的尾部必须保持全零；q_abs/q_pe 每层都覆盖前 heads 行，
+        # 因此按 (device, heads) 缓存缓冲，只在扩容时 zero 一次。此前每层都
+        # cat + new_zeros 再复制，prefill 一层会多搬约 900MB。
+        buffers = getattr(self, "_flashmla_qbuf", None)
+        if buffers is None:
+            buffers = self._flashmla_qbuf = {}
+        key = (q_abs.device, heads)
+        q = buffers.get(key)
+        if q is None or q.shape[0] < rows or q.shape[-1] != q_abs.shape[-1] + q_pe.shape[-1]:
+            # workspace 必须可由后续的 eager 数值校验写回，不能让初次
+            # inference-mode 调用把它永久固定为 inference tensor。
+            with torch.inference_mode(False):
+                q = torch.zeros((rows, required, q_abs.shape[-1] + q_pe.shape[-1]),
+                                dtype=q_abs.dtype, device=q_abs.device)
+            buffers[key] = q
+        q = q[:rows]
+        q[:, :heads, :q_abs.shape[-1]].copy_(q_abs)
+        q[:, :heads, q_abs.shape[-1]:].copy_(q_pe)
         indices = slot_indices.to(torch.int32)
         # kernel 的 topk 宽度要求是 128 的整数倍；生产 index_topk=2048 已满足，
         # 缩配测试的 64 宽度需要补 -1，topk_length 会把 padding 跳过。
@@ -881,16 +1017,12 @@ class Glm53Model:
         lengths = slot_lens.to(_torch.int32)
         indptr = _torch.cat((_torch.zeros(1, dtype=_torch.int32, device=slot_indices.device),
                              _torch.cumsum(lengths, 0))).to(_torch.int32)
-        if rows <= 8:
-            # 解码时行数极少：直接切片比构建布尔掩码更省，代价是每行一次同步。
-            kv_indices = _torch.cat(
-                [slot_indices[t, :int(lengths[t])] for t in range(rows)]).contiguous()
-        else:
-            # prefill 行数多：用布尔掩码一次性取出每行的有效前缀。二维掩码索引
-            # 按行优先展开，恰好等于"逐行切片再拼接"，但不再逐行同步。
-            mask = (_torch.arange(k, device=slot_indices.device).unsqueeze(0)
-                    < lengths.unsqueeze(1))
-            kv_indices = slot_indices[mask].contiguous()
+        # 有效槽位统一在 GPU 上按行序筛选。不能在解码逐行 int(lengths[t])：
+        # 那是每行、每层一次 GPU→CPU 同步，批量 decode 会放大成数百次同步。
+        # 二维掩码按行优先展开，恰好保持"逐行切片再拼接"的确定性顺序。
+        mask = (_torch.arange(k, device=slot_indices.device).unsqueeze(0)
+                < lengths.unsqueeze(1))
+        kv_indices = slot_indices[mask].contiguous()
         # 有效性校验会强制同步，逐层都做太贵；不变式由 topk_slots 结构保证，
         # 需要排查时打开 GLM53_TRACE 再检查。
         if os.environ.get("GLM53_TRACE"):

@@ -14,9 +14,10 @@ ContinuousBatchScheduler::ContinuousBatchScheduler(std::vector<std::shared_ptr<C
           max_batch, token_budget, max_sequence, std::vector<int>{eos_token}) {}
 ContinuousBatchScheduler::ContinuousBatchScheduler(std::vector<std::shared_ptr<CacheGroup>> groups,
                      std::vector<int> capacities, bool shared, int max_requests, int max_batch,
-                     int token_budget, int max_sequence, std::vector<int> eos_tokens)
+                     int token_budget, int max_sequence, std::vector<int> eos_tokens, bool isolate_decode)
     : max_batch_(max_batch), token_budget_(token_budget), max_sequence_(max_sequence), eos_tokens_(std::move(eos_tokens)),
-      cache_(std::move(groups), std::move(capacities), shared), requests_(max_requests) {
+      isolate_decode_(isolate_decode),
+       cache_(std::move(groups), std::move(capacities), shared), requests_(max_requests) {
   if (max_requests <= 0 || max_batch <= 0 || token_budget <= 0)
     throw std::invalid_argument("调度容量必须为正数");
   for (int i = max_requests - 1; i >= 0; --i) free_slots_.push_back(i);
@@ -146,6 +147,9 @@ BatchPlan ContinuousBatchScheduler::next() {
     if (s.terminal || s.issued >= r.base.request.api.max_tokens) continue;
     if (budget == 0) break;
     bool decode = s.cursor >= int(r.input_ids.size());
+    // GLM 长上下文 DSA 会把所有请求的页表打成 MQA 的公共列维；开启隔离时
+    // 先完成已有 decode，再把 chunk budget 整体留给一个长 prefill。
+    if (isolate_decode_ && !decode && decodes > 0) break;
     bool long_prefill = r.input_ids.size() > size_t(token_budget_);
     if (!decode && long_prefill && active_prefill >= 0 && active_prefill != index) continue;
     if (!decode && !s.prefix_matched) {

@@ -1,0 +1,28 @@
+# GLM-5.3 单段 TP8，DCP8 位于同一 TP 组内，去掉 PP2 的 socket 段边界。
+# 与 PP2×TP4 保持相同模型、cache、batch 和 pending 口径，仅改拓扑。
+model: configs/glm53.yaml
+tokenizer: /mnt/shared-storage-user/hongwei-dev/bm_port/glm5.2-fp8-tokenizer/tokenizer.json
+dp_size: 1
+pp_size: 1
+pp_joint: false
+tp_size: 8
+dcp_size: 8
+distributed_port: 30400
+pending_limit: 1
+isolate_decode: false
+decode_cuda_graph: false
+host: 127.0.0.1
+port: 8000
+tokenizer_workers: 2
+max_requests: 16
+max_batch_size: 8
+max_batch_tokens: 8192
+page_size: 64
+cache_pool: token_major
+cache_group_blocks:
+  glm53: 4096
+num_pages: 4096
+attention_workspace_mib: 128
+startup_timeout_s: 1800
+ipc_dir: tmp/ipc
+archive_dir: tmp/archive

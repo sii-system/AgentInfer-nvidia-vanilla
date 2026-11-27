@@ -44,6 +44,7 @@ NB_MODULE(_scheduler, m) {
     .def(nb::init<int,int,int,int,int,int,int>())
     .def(nb::init<std::vector<std::shared_ptr<infer::CacheGroup>>,std::vector<int>,bool,int,int,int,int,int>())
     .def(nb::init<std::vector<std::shared_ptr<infer::CacheGroup>>,std::vector<int>,bool,int,int,int,int,std::vector<int>>())
+    .def(nb::init<std::vector<std::shared_ptr<infer::CacheGroup>>,std::vector<int>,bool,int,int,int,int,std::vector<int>,bool>())
     .def("slot_of", &infer::ContinuousBatchScheduler::slot_of);
   m.attr("Scheduler") = m.attr("ContinuousBatchScheduler");
 }

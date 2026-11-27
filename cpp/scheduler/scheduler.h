@@ -49,7 +49,8 @@ class ContinuousBatchScheduler : public BatchScheduler {
                            int max_sequence, int eos_token);
   ContinuousBatchScheduler(std::vector<std::shared_ptr<CacheGroup>> groups, std::vector<int> capacities,
                            bool shared, int max_requests, int max_batch, int token_budget,
-                           int max_sequence, std::vector<int> eos_tokens);
+                           int max_sequence, std::vector<int> eos_tokens,
+                            bool isolate_decode = false);
   ContinuousBatchScheduler(const ContinuousBatchScheduler&) = delete;
   ContinuousBatchScheduler& operator=(const ContinuousBatchScheduler&) = delete;
   void accept(const std::string& bytes) override;
@@ -70,6 +71,7 @@ class ContinuousBatchScheduler : public BatchScheduler {
   std::unordered_map<std::string, int> ids_;
   std::unordered_set<std::string> canceled_;
   std::vector<std::string> output_;
+  bool isolate_decode_ = false;
   bool reserve(RuntimeRequest& request, int end);
   bool preempt(int exclude);
   void emit(RuntimeRequest& request, const std::vector<int>& tokens, const std::string& reason);

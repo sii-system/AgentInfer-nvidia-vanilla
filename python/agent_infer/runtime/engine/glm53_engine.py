@@ -16,6 +16,8 @@ class Glm53Engine(Engine):
 
     def __init__(self, config, rank=0, world=1, group=None):
         self.config, self.rank, self.world, self.group = config, rank, world, group
+        # 支持由 profiler 派生 Engine 直接构造；rank_worker 已绑定时此处幂等。
+        torch.cuda.set_device(rank)
         self.start_layer = config.get("start_layer", 0)
         self.end_layer = config.get("end_layer", config["model_config"]["num_hidden_layers"])
         assert 0 <= self.start_layer < self.end_layer <= config["model_config"]["num_hidden_layers"]
@@ -25,7 +27,8 @@ class Glm53Engine(Engine):
             from agent_infer.runtime.parallel import DcpPartition
 
             assert dcp_size == world, (
-                f"DCP 位于每个 PP 段的 TP 组内，要求 dcp_size({dcp_size}) == 段内 TP({world})")
+                f"DCP 与实例内 TP 组重合，要求 dcp_size({dcp_size}) == TP({world})")
+            assert config["page_size"] % dcp_size == 0, "公共槽位 token 交错要求 page_size 可被 DCP 整除"
             self.dcp = DcpPartition(dcp_size, rank,
                                     config["model_config"]["num_attention_heads"] // world,
                                     group)
@@ -47,9 +50,12 @@ class Glm53Engine(Engine):
                                              end_layer=self.end_layer)
             else:
                 self.model = self.build_model(model_config, rank, world, group)
-                self.model.dcp = self.dcp
-                self.model.start_layer = self.start_layer
-                self.model.end_layer = self.end_layer
+            if self.dcp is not None:
+                assert self.model.dcp == self.dcp, "model 初始化必须收到同一个 DcpPartition"
+                if model_config.get("dcp_replicate_q_proj", False):
+                    assert self.model.q_replicated, "q replication 配置已开启，但模型未安装 full-head 权重"
+            self.model.start_layer = self.start_layer
+            self.model.end_layer = self.end_layer
             self.cache_groups = self.model_type.cache_groups(config, world)
             self.cache_pool = build_pool(config, self.cache_groups)
             self.cache_pool.allocate()
@@ -57,6 +63,10 @@ class Glm53Engine(Engine):
             self.last_sampled_tokens = torch.zeros(config["max_requests"], device="cuda",
                                                    dtype=torch.int64)
         self.stream.synchronize()
+        # 权重加载/反量化产生的临时块会被 caching allocator 保留：本机实测
+        # allocated≈115GiB、reserved≈140GiB，c8 的工作区就只剩 2GiB 可用。
+        # 初始化完成后显式归还这些已释放块，SGLang/vLLM 同样在加载后释放。
+        torch.cuda.empty_cache()
 
     def build_model(self, model_config, rank, world, group):
         # 单独成方法，便于用合成权重替换真实 checkpoint 做快速验证。
@@ -106,10 +116,15 @@ class Glm53Engine(Engine):
     def prepare_context(self, plan, graph=None):
         assert graph is None, "GLM-5.3 暂不支持 decode CUDA graph"
         ctx = SimpleNamespace(plan=plan, host=[], done=torch.cuda.Event())
-        # DCP 只接管每请求单行的 decode；chunked prefill 与 MTP target verify 的
-        # 多行 query 仍走完整 TP4 attention，避免 head 数与 q 打包语义混用。
+        # SGLang 在 DSA extend 也走 DCP：复制 full-head Q 后，每个 rank 处理本地
+        # KV，再合并 LSE。没有 q replication 时只保留原来的单行 decode 路径，
+        # 避免多行 prefill 再做两次大幅 Q all-gather。
         spans = [b - a for a, b in zip(plan.qo_indptr, plan.qo_indptr[1:])]
-        ctx.dcp_decode = self.dcp is not None and bool(spans) and all(s == 1 for s in spans)
+        model_config = self.config["model_config"]
+        dcp_extend = (model_config.get("dcp_replicate_q_proj", False)
+                      and model_config.get("dcp_extend", False))
+        ctx.dcp_decode = self.dcp is not None and bool(spans) and (
+            all(s == 1 for s in spans) or dcp_extend)
 
         def host(values, dtype):
             tensor = torch.tensor(values, dtype=dtype, pin_memory=True)
@@ -142,15 +157,20 @@ class Glm53Engine(Engine):
         for r, table in enumerate(tables):
             starts.append(sum(t.numel() for t in tables[:r]))
             request_of.extend([r] * (qo[r + 1] - qo[r]))
+        # MQA 可以按请求取自己的物理列区间；这些是主机计划元数据，
+        # 每一层无需再读回设备端 visible 数组决定分组。
         total = sum(t.numel() for t in tables)
+        ctx.request_indptr = qo
+        ctx.pack_starts = starts + [total]
         ctx.pack_slots = (torch.cat(tables).to("cuda", non_blocking=True)
                           if total else torch.zeros(0, dtype=torch.int32, device="cuda"))
         request = torch.tensor(request_of, dtype=torch.int64)
         ctx.ks = (torch.tensor(starts, dtype=torch.int32)[request]).to("cuda", non_blocking=True)
         ctx.ke = ctx.ks + ctx.positions + 1
-        # 窗口右端必须在紧凑缓冲内：这条不成立说明页表与 positions 不同源（例如 window 组）。
-        assert int(ctx.ke.max()) <= ctx.pack_slots.numel(), (
-            f"可见窗口 {int(ctx.ke.max())} 超出紧凑缓冲 {ctx.pack_slots.numel()}")
+        # 可见窗口上界是内部不变式；性能前向不能为校验它而 GPU→CPU 同步。
+        if os.environ.get("GLM53_TRACE"):
+            assert int(ctx.ke.max()) <= ctx.pack_slots.numel(), (
+                f"可见窗口 {int(ctx.ke.max())} 超出紧凑缓冲 {ctx.pack_slots.numel()}")
 
     @torch.inference_mode()
     def forward(self, plan):

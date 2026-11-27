@@ -1,12 +1,16 @@
+import os
 from dataclasses import dataclass
 
 import torch
 import torch.distributed as dist
 
 
+_MERGE_TRITON_CONTEXT = None
+
+
 @dataclass(frozen=True)
 class DcpPartition:
-    # 目标拓扑中 DCP 就是所在 PP 段的完整 TP 组，不另建 NCCL subgroup。
+    # 单段/PP段内的 DCP 与完整 TP 组重合，不另建 NCCL subgroup。
     size: int
     rank: int
     local_heads: int
@@ -18,7 +22,7 @@ class DcpPartition:
         if self.local_heads <= 0:
             raise ValueError(f"local_heads 必须为正数，实际 {self.local_heads}")
         if dist.get_world_size(self.group) != self.size:
-            raise ValueError("目标 PP2+TP4+DCP4 要求每个 TP 组整体参与 DCP")
+            raise ValueError("DCP 要求所在实例的完整 TP 组整体参与")
 
     def local_public_kv(self, slot_indices):
         # 当前缓存索引指的仍是公开槽位，按 token 交错规则过滤本 rank 的部分。
@@ -36,21 +40,61 @@ class DcpPartition:
         dist.all_gather(received, tensor.contiguous(), group=self.group)
         return torch.cat(received, dim=1)
 
-    def merge_attention(self, out, lse):
-        # FlashInfer 这里返回自然对数 LSE，直接用 logsumexp/exp，不再做 log2 换算。
+    def merge_attention(self, out, lse, valid_lengths=None):
+        if valid_lengths is not None:
+            # 不依赖 backend 对零长度行返回的 LSE：这类行必须贡献零权重。
+            visible = valid_lengths.to(torch.int32).gt(0).unsqueeze(-1)
+            out = torch.where(visible.unsqueeze(-1), out, torch.zeros_like(out))
+            lse = torch.where(visible, lse, torch.full_like(lse, float("-inf")))
         if out.shape[:2] != lse.shape:
             raise ValueError(f"partial out {tuple(out.shape)} 与 LSE {tuple(lse.shape)} 不匹配")
-        gathered_out = [torch.empty_like(out) for _ in range(self.size)]
-        gathered_lse = [torch.empty_like(lse) for _ in range(self.size)]
-        dist.all_gather(gathered_out, out.contiguous(), group=self.group)
-        dist.all_gather(gathered_lse, lse.contiguous(), group=self.group)
-        lses = torch.stack(gathered_lse).to(torch.float32)
+        if out.dtype != torch.bfloat16 or out.shape[-1] % 2 or lse.dtype != torch.float32:
+            raise TypeError("DCP merge 要求 BF16 even-dim out 与 FP32 LSE")
+        if os.environ.get("GLM53_DCP_RS_MERGE") == "1":
+            return self._merge_attention_rs(out, lse)
+        return self._merge_attention_packed(out, lse)
+
+    def _merge_attention_packed(self, out, lse):
+        # 默认 packed 基线：两个 BF16/LSE bit pattern 一次 all-gather，再按
+        # logsumexp 合并。显式保留给对照与没有 SGLang DCP 后端的环境。
+        packed = torch.empty((*out.shape[:2], out.shape[-1] // 2 + 1),
+                             dtype=torch.int32, device=out.device)
+        packed[..., :-1] = out.contiguous().view(torch.int32)
+        packed[..., -1] = lse.contiguous().view(torch.int32)
+        gathered = torch.empty((self.size, *packed.shape), dtype=torch.int32,
+                               device=out.device)
+        dist.all_gather_into_tensor(gathered, packed, group=self.group)
+        lses = gathered[..., -1].contiguous().view(torch.float32)
         global_lse = torch.logsumexp(lses, dim=0)
         weights = torch.nan_to_num(
             torch.exp(lses - global_lse), nan=0.0, posinf=0.0, neginf=0.0)
         merged = sum(
-            part.to(torch.float32) * weight.unsqueeze(-1)
-            for part, weight in zip(gathered_out, weights)
+            gathered[rank, ..., :-1].view(torch.bfloat16).to(torch.float32)
+            * weights[rank].unsqueeze(-1)
+            for rank in range(self.size)
         ).to(out.dtype)
         begin = self.rank * self.local_heads
         return merged[:, begin:begin + self.local_heads].contiguous()
+
+    def _merge_attention_rs(self, out, lse):
+        # SGLang cp_lse_ag_out_rs_mla：只 all-gather 很小的 LSE，用 Triton
+        # 完成自然对数归一化，再沿 head reduce-scatter，而不是搬完整 out。
+        from sglang.kernels.ops.attention.dcp_kernels import CPTritonContext, correct_attn_out
+
+        global _MERGE_TRITON_CONTEXT
+        if _MERGE_TRITON_CONTEXT is None:
+            _MERGE_TRITON_CONTEXT = CPTritonContext()
+        rows, heads, dim = out.shape
+        assert heads == self.local_heads * self.size, "DCP merge 要求完整 head 空间"
+        lses = torch.empty((self.size, *lse.shape), dtype=torch.float32,
+                           device=out.device)
+        dist.all_gather_into_tensor(lses, lse.contiguous(), group=self.group)
+        # FlashMLA 在调用前已把 LSE 转成自然对数，不能与 exp2 混用。
+        corrected, _ = correct_attn_out(
+            out, lses, self.rank, _MERGE_TRITON_CONTEXT,
+            out.new_empty((heads, rows, dim)), is_lse_base_on_e=True)
+        assert corrected.is_contiguous(), "DCP Triton 输出必须保持 head-major contiguous"
+        flat = corrected.reshape(self.size, -1)
+        received = torch.empty_like(flat[0])
+        dist.reduce_scatter_tensor(received, flat, group=self.group)
+        return received.view(self.local_heads, rows, dim).transpose(0, 1).contiguous()
