@@ -20,6 +20,7 @@ class Glm53Engine(Engine):
         torch.cuda.set_device(rank)
         self.start_layer = config.get("start_layer", 0)
         self.end_layer = config.get("end_layer", config["model_config"]["num_hidden_layers"])
+        self.decode_graphs = {}
         assert 0 <= self.start_layer < self.end_layer <= config["model_config"]["num_hidden_layers"]
         dcp_size = config.get("dcp_size", 1)
         self.dcp = None
@@ -67,6 +68,36 @@ class Glm53Engine(Engine):
         # allocated≈115GiB、reserved≈140GiB，c8 的工作区就只剩 2GiB 可用。
         # 初始化完成后显式归还这些已释放块，SGLang/vLLM 同样在加载后释放。
         torch.cuda.empty_cache()
+        if config.get("decode_cuda_graph", False):
+            self.capture_decode_graphs()
+
+    def capture_decode_graphs(self):
+        from .glm53_decode_graph import CaptureProfile, Glm53DecodeGraph
+
+        assert self.config.get("pending_limit", 1) == 1, "GLM graph 目前限定 pending_limit=1"
+        quota = self.config.get("decode_graph_quota")
+        assert quota is not None and quota > 0, "GLM graph 必须显式配置 decode_graph_quota"
+        assert quota % self.config["page_size"] == 0, "graph quota 必须按缓存页对齐"
+        sizes = self.config.get("decode_graph_batch_sizes",
+                                range(1, self.config["max_batch_size"] + 1))
+        assert sizes, "启用 graph 时 batch size 列表不能为空"
+        with torch.cuda.stream(self.stream):
+            for size in sizes:
+                # 这里必须使用 engine 的提交流，保证预捕 buffers、capture 和 replay
+                # 的写入顺序与后续实际 plan 完全一致。
+                profile = CaptureProfile("single", size=size, quota=quota)
+                graph = Glm53DecodeGraph(self, profile)
+                graph.capture()
+                self.decode_graphs[size] = graph
+        self.stream.synchronize()
+        if self.rank == 0:
+            print(f"GLM decode graph captured sizes={list(self.decode_graphs)} quota={quota}",
+                  flush=True)
+
+    def decode_graph_for(self, plan):
+        if self.decode_graphs and all(t < 0 for t in plan.tokens):
+            return self.decode_graphs.get(len(plan.tokens))
+        return None
 
     def build_model(self, model_config, rank, world, group):
         # 单独成方法，便于用合成权重替换真实 checkpoint 做快速验证。
@@ -114,7 +145,6 @@ class Glm53Engine(Engine):
         return tables
 
     def prepare_context(self, plan, graph=None):
-        assert graph is None, "GLM-5.3 暂不支持 decode CUDA graph"
         ctx = SimpleNamespace(plan=plan, host=[], done=torch.cuda.Event())
         # SGLang 在 DSA extend 也走 DCP：复制 full-head Q 后，每个 rank 处理本地
         # KV，再合并 LSE。没有 q replication 时只保留原来的单行 decode 路径，
@@ -140,6 +170,15 @@ class Glm53Engine(Engine):
             ctx.temperature = device(plan.temperature, torch.float32)
             ctx.top_p, ctx.top_k = device(plan.top_p, torch.float32), device(plan.top_k, torch.int32)
         ctx.cpu_sampled = torch.empty(len(plan.sample_slots), dtype=torch.int64, pin_memory=True)
+        if graph is not None:
+            # Graph 自身的静态输入只喂模型；真实 plan、采样参数与 pinned 结果
+            # 生命周期仍归本 ctx，采样永不进入图。
+            graph.prepare(plan)
+            for name in ("tokens", "sources", "positions", "write_rows", "sample_rows",
+                         "pack_slots", "ks", "ke"):
+                setattr(ctx, name, getattr(graph, name))
+            ctx.dcp_decode = graph._ctx.dcp_decode
+            return ctx
         ctx.tokens, ctx.sources = device(plan.tokens), device(plan.sources)
         ctx.positions = device(plan.positions, torch.int32)
         ctx.sample_rows = device(plan.sample_rows)
@@ -175,11 +214,16 @@ class Glm53Engine(Engine):
     @torch.inference_mode()
     def forward(self, plan):
         with torch.cuda.stream(self.stream):
-            ctx = self.prepare_context(plan)
-            tokens = torch.where(ctx.tokens < 0, self.last_sampled_tokens[ctx.sources], ctx.tokens)
-            # 层循环只在模型里保留一份，Engine 只负责缓存绑定与上下文构造。
-            ctx.logits = self.model.forward(tokens, ctx, self.latent, self.index_k,
-                                            self.index_scale)
+            graph = self.decode_graph_for(plan)
+            ctx = self.prepare_context(plan, graph)
+            if graph is not None:
+                ctx.logits = graph.replay()
+            else:
+                tokens = torch.where(ctx.tokens < 0,
+                                     self.last_sampled_tokens[ctx.sources], ctx.tokens)
+                # 层循环只在模型里保留一份，Engine 只负责缓存绑定与上下文构造。
+                ctx.logits = self.model.forward(tokens, ctx, self.latent, self.index_k,
+                                                self.index_scale)
         return ctx
 
     @torch.inference_mode()
@@ -188,7 +232,12 @@ class Glm53Engine(Engine):
         producer = torch.cuda.current_stream()
         with torch.cuda.stream(self.stream):
             self.stream.wait_stream(producer)
-            ctx = self.prepare_context(plan)
+            graph = self.decode_graph_for(plan) if hidden is None else None
+            ctx = self.prepare_context(plan, graph)
+            if graph is not None:
+                ctx.logits = graph.replay()
+                ctx.done.record()
+                return ctx, carry
             tokens = torch.where(ctx.tokens < 0,
                                  self.last_sampled_tokens[ctx.sources], ctx.tokens)
             x = (self.model.embed(tokens) if hidden is None else hidden)
@@ -234,6 +283,9 @@ class Glm53Engine(Engine):
 
     def close(self):
         self.stream.synchronize()
+        for graph in self.decode_graphs.values():
+            graph.close()
+        self.decode_graphs.clear()
         if self.weight_lease is not None:
             del self.model
             self.weight_lease.close()

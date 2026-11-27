@@ -966,12 +966,14 @@ class Glm53Model:
         required = 64  # Hopper flash_mla_sparse 要求 head 数按 64 对齐
         assert heads <= required and required % heads == 0, f"head 数 {heads} 无法对齐到 {required}"
         # padded head 的尾部必须保持全零；q_abs/q_pe 每层都覆盖前 heads 行，
-        # 因此按 (device, heads) 缓存缓冲，只在扩容时 zero 一次。此前每层都
+        # 因此按 (device, heads, rows) 缓存缓冲，只在首次分配时 zero 一次。此前每层都
         # cat + new_zeros 再复制，prefill 一层会多搬约 900MB。
         buffers = getattr(self, "_flashmla_qbuf", None)
         if buffers is None:
             buffers = self._flashmla_qbuf = {}
-        key = (q_abs.device, heads)
+        # rows 也是输入生命周期的一部分：多个 batch 的 decode graph 分别持有
+        # 自己的 Q 指针，不能只保留最后一个较大的共享缓冲。
+        key = (q_abs.device, heads, rows)
         q = buffers.get(key)
         if q is None or q.shape[0] < rows or q.shape[-1] != q_abs.shape[-1] + q_pe.shape[-1]:
             # workspace 必须可由后续的 eager 数值校验写回，不能让初次

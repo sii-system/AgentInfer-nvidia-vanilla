@@ -889,3 +889,44 @@ all-gather 很小的自然对数 LSE，再沿 head 做 BF16 reduce-scatter。共
 
 因此，不能用组件 2.94x 声称 c8 或原 SLO 改进；默认 `GLM53_DCP_RS_MERGE=0`。这个保留
 的显式实验路径便于后续 graph/特定 batch 继续分离收益，不进入当前性能基线。
+
+### 19.5 TP8 纯 decode CUDA Graph：真实接入后的 c8 对照
+
+本轮正式接入完整 78 层的 **TP8 单段** decode graph。图为每个 batch size 固定输入、
+每请求固定 sequence quota，真实 token/positions/pages 每步从 pinned staging 更新；
+prefill/mixed 保持 eager，采样、广播、结果退休都在图外。没有 speculative decoding、
+MTP draft 或固定 token 轨迹。当前选择为
+[`configs/glm53-tp8-dcp8.yaml`](../configs/glm53-tp8-dcp8.yaml)
+中的 `decode_cuda_graph: true`、`decode_graph_quota: 82944`（ISL 81920 + OSL 上限
+1024，按 64-token 页对齐），同时 `pending_limit: 1`，以防覆盖上一轮的 graph logits。
+
+启动命令需要显式 `GLM53_FLASHMLA=1`、`GLM53_MOE_HPC=1`，DCP merge 使用默认 packed
+路径（本组对应 `GLM53_DCP_RS_MERGE=0`）。`Glm53Engine` 仅在 `tokens` 都为 decode
+sentinel 时选择对应图的 `prepare/replay`，其余请求不伪装成 fixed-shape 输入。
+所有 batch 的 Q workspace 按 `(device, heads, rows)` 保活；每个请求有独立 pinned 页缓冲，
+metadata-ready event 防止覆盖尚未消费的 H2D 源数据。启动时记录捕获的 sizes 与 quota。
+
+同负载、同 seed、8 requests 成功、c8、ISL 81920、OSL 8 的结果：
+
+| 路径 | 总时长 (s) | TTFT p90 (ms) | TPOT p90 (ms) | TPOT mean (ms) | 总 token/s |
+|---|---:|---:|---:|---:|---:|
+| TP8 HPC，eager、packed merge | 15.01 | 13522.77 | 549.94 | 383.80 | 43651.30 |
+| **TP8 HPC + pure-decode Graph（staging 防护后）** | **12.88** | **12254.51** | **503.43** | **298.08** | **50873.67** |
+
+这些是 c8/OSL 8 筛查的实测，不是原 `<5000ms / <50ms` SLO 达标，也不替代 c16 或
+200-request、OSL 上限 1024 的验收。与同一 8-flow 的 SGLang 历史对照（TTFT p90 6935ms、
+TPOT p90 335.51ms）仍不能说达标；mean TPOT 的一项改善不能替代 p90 比较。
+
+验证依据：
+
+- `tests/correctness/glm53_decode_graph_check.py` 的同步点、调用图、preflight、随机页表与
+  配额检查通过；该检查的 stub 不等同于真实模型运行。
+- 独立真实 TP8 B1 的正式 Engine 捕图成功，第二请求触发 15 次 replay，16 个采样 token 与
+  eager 一致。之后又将 B8 接入正式 Engine，实际触发 15 次 replay，8 个请求各 16 个
+  token 与 eager 逐个一致。此检查保存在
+  [`glm53_tp8_graph_check.py`](../tests/correctness/glm53_tp8_graph_check.py)。
+- graph 配置的首次完整 c8 为 12.97s；加入每请求 staging 隔离及 metadata-ready event 后
+  复测为 12.88s，覆盖两次完整服务启动与 8/8 请求，未用模拟 response 代替服务端。
+
+限制仍是 TP8 单段、显式 quota、`pending_limit=1`、HPC + FlashMLA + packed DCP merge；
+PP graph、trace-replay 后端与超过 quota 的请求没有启用。原 SLO 验收仍需单独完成。

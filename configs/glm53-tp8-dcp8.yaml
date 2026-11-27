@@ -10,7 +10,9 @@ dcp_size: 8
 distributed_port: 30400
 pending_limit: 1
 isolate_decode: false
-decode_cuda_graph: false
+decode_cuda_graph: true
+# 目标工作负载 ISL 81920 + OSL 上限 1024，按 64-token 页对齐。
+decode_graph_quota: 82944
 host: 127.0.0.1
 port: 8000
 tokenizer_workers: 2
