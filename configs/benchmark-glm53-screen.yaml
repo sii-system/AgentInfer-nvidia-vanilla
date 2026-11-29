@@ -1,0 +1,13 @@
+tokenizer: /mnt/shared-storage-user/hongwei-dev/bm_port/glm5.2-fp8-tokenizer/tokenizer.json
+base_url: http://127.0.0.1:8134
+requests: 200
+concurrency: 8
+input_tokens: 81920
+shared_prefix_tokens: 73728
+max_tokens: 8
+seed: 20261106
+temperature: 1.0
+top_p: 1.0
+top_k: 0
+timeout_s: 3600
+prompt: "The quick brown fox jumps over the lazy dog. Pack my box with five dozen liquor jugs. How vexingly quick daft zebras jump! Sphinx of black quartz, judge my vow. The five boxing wizards jump quickly. Bright vixens jump; dozy fowl quack."
