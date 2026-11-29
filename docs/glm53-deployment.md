@@ -1174,3 +1174,60 @@ packed DCP merge）再次 fresh-service 跑同一 c8 正式负载：
 `git diff` 为空，生产路径仍是 §19.11 的已验收配置。下一轮若继续 c16，只能走两条路：
 (a) 真正的 prefill/decode 流水或独立 prefill 资源，避免混批摊销；
 (b) 继续压 B16 decode 的 GPU step 与每 token 服务固定开销。不能再靠延迟 prefill 赌 SLO。
+
+### 19.13 DCP merge 融合成单个 Triton kernel：c16 TPOT 51.15ms，仍差 1.15ms
+
+§19.10 把 BF16→FP32 的转换收成了一个 kernel，但每层仍是「整包转 FP32 → 8 次乘权重 →
+8 次原地加 → 写回」的多 kernel 链，B16 每步要重复 78 层。这里把这段链整体换成
+[kernels/dcp_merge.py](../python/agent_infer/kernels/dcp_merge.py) 的
+`merge_packed_v`：一个 program 处理一行某 rank 的 head，从 packed 缓冲直接按 BF16 读 V，
+按 rank 顺序累加后写回。**LSE 与 weights 仍由 PyTorch 计算**，避免把已验证的 `logsumexp`
+数值行为一起改坏。开关 `GLM53_DCP_FUSED_MERGE=1`，默认关闭。
+
+数值上踩了三个坑，全部靠逐位对照定位，没有一次用“误差很小”放行：
+
+1. 默认的 `merged += product` 在部分 rank 出现 1 ulp BF16 差异（指令重排/FMA）；
+2. 改写成 PTX `mul.f32` / `add.f32` 后仍然偏，因为 ptxas 仍可把它们收缩成 FMA；
+3. 最终用 `mul.rn.f32` / `add.rn.f32`（即 `__fmul_rn` / `__fadd_rn`）加输出
+   `cvt.rn.bf16.f32`，DCP size 1/2/4/8、rows 1/8/16、首尾 rank、全 `-inf` 的零贡献行，
+   FP32 与 BF16 全部 **bitwise 相等**（`tests/correctness/glm53_dcp_fused_merge_check.py`，
+   单卡，不需要权重与 NCCL）。
+
+门禁与实测：
+
+- 真实 TP8/B8 eager-vs-graph 逐 token 矩阵与原实现**完全相同**；
+- B16 纯 graph replay **43.74 → 38.80ms**，含主机准备的 step 45.56 → 39.78ms；
+- 融合 kernel 自身在 trace 里是 780 次启动 / 合计 **1.581ms**（0.158ms/step，2.03µs/次），
+  所以收益来自删掉 PyTorch 的 elementwise 链和中间 FP32 缓冲，不是 kernel 变快；
+  这个 kernel 已无 thread 配置可调空间。
+
+正式 c16（`tmp/glm53-opt/glm53-tp8-dcp8-b16.yaml`，fresh service，200 请求，OSL 上限
+1024，temp 1.0，seed 20261106）四轮演进：
+
+| 指标 | §19.9 未修主机页表 | 修页表 | +§19.10 merge | **+§19.13 融合** |
+|---|---:|---:|---:|---:|
+| 完成 | 200/200 | 200/200 | 200/200 | **200/200** |
+| 总时长 | — | — | — | **632.68 s** |
+| 输出 token | — | — | — | **193626** |
+| TTFT mean / median / **p90** | — | — | — | **3034.28 / 2336.50 / 3029.03** |
+| TPOT mean / median / **p90** | 56.23 / 53.83 / 56.87 | — | — / 50.56 / 53.35 | **49.24 / 47.95 / 51.15** |
+| 输出吞吐 | — | — | (275.54) | **306.04 tok/s** |
+
+结论：
+
+- c16 **TTFT p90 3029.03 < 5000ms 通过**，TPOT 从 53.35 降到 51.15ms，**仍比 50ms 高
+  1.15ms，不判通过**；p99 65.92ms 说明尾部仍有混批插入，p90 与 median 只差 3.2ms，
+  已不是 mask 型的个别离群；
+- 吞吐 275.54 → 306.04 tok/s（+11%），总时长缩短，说明这次是真实加速而不只是 p90 挪位；
+- 该改动**尚未设为生产默认**：转默认前必须先跑 c8 正式回归确认不退化（c8 的 SLO 是在
+  关掉它的配置上验收的），本轮只做到 opt-in 验证；
+- 正式日志：`tmp/glm53-opt/c16-formal-postmerge-c16-n200.log`（+§19.10）与
+  `tmp/glm53-opt/c16-formal-fused-c16-n200.log`（§19.13），trace 分析见
+  `tmp/glm53-opt/profile-b16-fused-analysis.txt`。
+
+下一步只剩 1.15ms：B16 每 step 的 GPU 预算里 `sm90_fp8_mqa_logits` 7.61ms（63 次，
+1.21ms/次，走 `cuLaunchKernelEx` 非图内路径）、MoE `group_gemm` 7.05ms、
+`sm90_fp8_gemm_1d2d` 4.98ms、`vectorized_gather_kernel` 4.56ms（73 次，0.625ms/次）、
+NCCL AllGather 3.60 / AllReduce 3.45ms，另有 `vectorized_elementwise_kernel` 每步约
+1708 次启动。融合 kernel 自己已无可压空间，剩余手段是把 LSE/weights 也并进 kernel，
+或查清 MQA logits 为什么是按 `cuLaunchKernelEx` 出图执行。
