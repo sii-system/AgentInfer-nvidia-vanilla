@@ -1102,3 +1102,22 @@ mid-group 新请求 prefill 插入。没有 speculative decoding；c16 生产默
 TTFT 从 8.1s 线性涨到 **128.6s**，p90 必然远超 5s，因此不采用。c16 要同时满足 TTFT 和
 TPOT，需要在中间的调度策略（prefill 与 decode 分组但不禁用）或前端每 token 开销上继续
 优化，本轮没有可交付的达标配置。
+
+### 19.10 DCP merge：保留 float32 归约顺序，减少 elementwise launch
+
+paged decode 的 kernel trace 显示，DCP merge 的 `_merge_attention_packed` 原实现按 8 个
+rank 在 Python 循环里做 `BF16 out -> FP32 -> 乘权重 -> 加`，每层约 24 个 elementwise
+kernel；78 层约 1872 次 launch，对应约 5–6ms GPU 时间。
+
+把这一步改成：一次完成 `[size, B, heads, dim]` 的 BF16→FP32 转换，然后仍按 rank 0..7
+顺序做乘法和原地 `add_`，最后 `.to(bfloat16)`。这样**不改变 float32 的舍入顺序**，但把
+每 rank 的独立转换收成一个 kernel。B8 对照：
+
+- 纯 graph replay：**37.29 → 35.81ms**；
+- 真实 B8 decode step：median **39.99 → 38.47ms**，mean 40.98 → 39.03ms；
+- eager 与 graph 的 15 次 replay token 矩阵和基线**逐 token 完全一致**（不是只比相对误差）。
+
+最初试过 `sum(dim=0)` 的向量化写法，虽然数学等价，但树形归约改变了 float32 舍入，
+B8 greedy token 与基线分叉，因此没有保留；最终版本必须是“顺序归约 + 减少转换 kernel”。
+该 merge 对 c16 也有同量级收益，但没有把 c16 的 TPOT 从 56.87ms 拉到 50ms 以下，
+所以 c16 仍不判定通过。

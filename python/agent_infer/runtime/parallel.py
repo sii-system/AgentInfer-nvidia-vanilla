@@ -68,13 +68,15 @@ class DcpPartition:
         global_lse = torch.logsumexp(lses, dim=0)
         weights = torch.nan_to_num(
             torch.exp(lses - global_lse), nan=0.0, posinf=0.0, neginf=0.0)
-        merged = sum(
-            gathered[rank, ..., :-1].view(torch.bfloat16).to(torch.float32)
-            * weights[rank].unsqueeze(-1)
-            for rank in range(self.size)
-        ).to(out.dtype)
+        # 一次完成 [size, B, heads, dim] 的 BF16→FP32 转换，再按 rank 顺序做
+        # 乘法与原地加法：保留原实现的 float32 舍入顺序，避免把归约改成树形后
+        # 在 greedy 近 tie 上分叉。
+        partial = gathered[..., :-1].view(torch.bfloat16).to(torch.float32)
+        merged = partial[0] * weights[0].unsqueeze(-1)
+        for rank in range(1, self.size):
+            merged.add_(partial[rank] * weights[rank].unsqueeze(-1))
         begin = self.rank * self.local_heads
-        return merged[:, begin:begin + self.local_heads].contiguous()
+        return merged.to(out.dtype)[:, begin:begin + self.local_heads].contiguous()
 
     def _merge_attention_rs(self, out, lse):
         # SGLang cp_lse_ag_out_rs_mla：只 all-gather 很小的 LSE，用 Triton
