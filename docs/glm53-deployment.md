@@ -1024,3 +1024,38 @@ TTFT **1.38×**、TPOT **1.21×**、输出吞吐 **0.90×**，所以“不低于
 
 正式日志：`tmp/glm53-opt/traces/tp8-paged-formal-c8-c8-n200.log`。该结果不声明在
 c16、不同 temperature 或不同 endpoint 下同样成立。
+
+### 19.8 prefill 归因与三个已判死的候选
+
+为解释剩余 TTFT 差距，用现有 `glm53_decode_profile.py` 抓了一个 prefill plan 的 trace
+（8 请求、81920 输入、OSL 8、`--trace-at 1`、HPC + FlashMLA + paged）。诊断口径下
+**单 plan wall 666.97ms**，GPU 约 667ms，host 空档很小；按 plan 折算的 GPU 时间：
+
+| 阶段 | GPU ms/plan | 说明 |
+|---|---:|---|
+| `mla/sparse_mla` | ≈201 | FlashMLA，q 补到 64 head |
+| `index_topk`（MQA logits + top-k） | ≈146 | 32 head、全列、每 rank 重复 |
+| MoE（HPC） | ≈149 | `group_gemm_blockwise_fp8` + activation |
+| `fill_visible + slot_table` | ≈25（host） | Python 页表展开，不是主项 |
+| NCCL allreduce | ≈15 | MoE TP 通信 |
+
+据此验证了三个候选，全部失败即撤，不进入生产源码：
+
+1. **FA3 原生 8 head 覆盖 prefill**：独立 probe（rows=8192、8 head、topk=2048）
+   FlashMLA 补 64 head **3.514ms**，FA3 无 LSE **3.941ms**，只有 0.89×；out 相对误差
+   4.237e-3。FLOPs 降到 1/8 没有转化为 wall，varlen/page_size=1 的调度成本抵消了收益。
+2. **TP rank0 计算 indexer 后广播 top-k**：B8 预填 + 15 次 replay 的 token 与基线逐位一致，
+   但 c8 fresh-service 为 12.70s / TTFT p90 12171.91ms / TPOT p90 501.13ms /
+   51609.12 tok/s，对比 paged 默认 12.76s / 12259.07ms / 494.03ms / 51379.82，只有噪声级
+   变化。原因是所有 rank 同步执行同一层，rank0 仍承担完整 indexer 时间，关键路径没有下降，
+   只是让其余 rank 等 broadcast；NCCL 开销还略伤 TPOT。
+3. **`fast_topk_transform_fused` 替换 where+gather**：小张量探针确认它与当前
+   `pack_slots` 的 page-table 语义不直接等价（输出索引存在偏移），且最多省约 35ms/plan，
+   风险/收益不成立。
+
+paged decode 的新 trace 也说明 indexer 已不是 decode 热点：剩余 GPU 大头是 HPC MoE
+≈8.5ms、NCCL ≈5.8ms、各种 elementwise copy/add/mul ≈6.5ms；纯 graph replay 37.29ms
+已接近 b0 的 TPOT 37.93ms。正式 TPOT 45.84ms 的超出量主要来自 mid-group 新请求 prefill
+插入和 host/streaming 开销，而不是 decode kernel 本身。若要把 TTFT 也压到 b0 的
+2627ms 量级，下一步需要真正的 PP2 流水重叠（每卡 41/37 层、段间 p2p），不是再加一个
+单 kernel 开关；该改动在共享运行时，本轮未做，也不声明可达。
