@@ -254,7 +254,7 @@ class Glm53DecodeGraph:
         self.captured = False
         self.graph = None
         self.logits = None
-        self._prev_tables = [None] * profile.size
+        self._prev_pages = [None] * profile.size
         self.replays = 0
         if not metadata_only:
             self._build_buffers()
@@ -360,33 +360,41 @@ class Glm53DecodeGraph:
             raise RuntimeError("metadata_only 仅用于静态配额检查，不能 prepare")
         self.validate_plan(plan)
         p, st = self.profile, self._staging
-        tables = self.slot_tables(plan)
+        page = self.engine.config["page_size"]
+        group = plan.cache_groups[0]
+        pages = self.engine._as_list(group.indices)
+        indptr = self.engine._as_list(group.indptr)
         # 保护复用的 pinned buffers；live plan 与 pages 仍允许来自上一事件，
         # 因为它们只在主机上被读取并重新构造，不修改 GPU staging。
         self._metadata_done.synchronize()
         sources = list(plan.sources)
         positions = list(plan.positions)
-        previous = (list(self._prev_tables) if not force_rebuild else [None] * p.size)
+        previous = (list(self._prev_pages) if not force_rebuild else [None] * p.size)
         if len(previous) != p.size:
             previous = [None] * p.size
-        for r, table in enumerate(tables):
-            assert len(table) <= p.quota, (
-                f"请求 {r} 的页表 {len(table)} 超出 quota={p.quota}：需要按 seq 分桶捕图，"
-                "或增大 quota（代价见 describe()）")
+        current = []
+        for r in range(p.size):
+            owned = pages[indptr[r]:indptr[r + 1]]
             visible = positions[r] + 1
-            assert 1 <= visible <= len(table) <= p.quota, (
+            slots_total = len(owned) * page
+            assert visible <= slots_total <= p.quota, (
                 f"请求 {r} 的可见长度 {visible} 与实际页表/配额不符: "
-                f"slots={len(table)}, quota={p.quota}")
+                f"pages={len(owned)}, quota={p.quota}：需要按 seq 分桶捕图，"
+                "或增大 quota（代价见 describe()）")
             old = previous[r]
-            # 新页表以旧页表为前缀 ⇒ 只写增量；否则整段重写（槽位复用/重分配）
-            lo = len(old) if old is not None and table[:len(old)] == old else 0
-            hi = len(table)
+            # 页表以旧页表为前缀 ⇒ 只展开新增页；否则整段重写（槽位复用/重分配）。
+            lo = len(old) if old is not None and owned[:len(old)] == old else 0
+            hi = len(owned)
             if hi > lo:
+                n = (hi - lo) * page
+                slots = [page_id * page + off
+                         for page_id in owned[lo:hi] for off in range(page)]
                 staging = self._pack_staging[r]
-                staging[:hi - lo].copy_(torch.tensor(table[lo:hi], dtype=torch.int32))
-                base = r * p.quota
-                self.pack_slots[base + lo:base + hi].copy_(
-                    staging[:hi - lo], non_blocking=True)
+                staging[:n].copy_(torch.tensor(slots, dtype=torch.int32))
+                base = r * p.quota + lo * page
+                self.pack_slots[base:base + n].copy_(
+                    staging[:n], non_blocking=True)
+            current.append(list(owned))
 
         st["tokens"].copy_(torch.tensor(list(plan.tokens), dtype=torch.int64))
         st["sources"].copy_(torch.tensor(sources, dtype=torch.int64))
@@ -400,7 +408,7 @@ class Glm53DecodeGraph:
         self.write_rows.copy_(st["write_rows"], non_blocking=True)
         self.ke.copy_(st["ke"], non_blocking=True)
         self._metadata_done.record()
-        self._prev_tables = [list(table) for table in tables]
+        self._prev_pages = current
         return self
 
     # ------------------------------------------------------------------ capture
