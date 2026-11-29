@@ -586,18 +586,27 @@ class Glm53Model:
         visible = (ctx.ks, ctx.ke)
         slots, lens, full = carry
         extra = getattr(self, "extra_layers", None) or {}
+        # paged indexer 只在固定 quota 的纯 decode 图中启用；prefill/混合批次仍走
+        # 现有 dense gather，避免把逐 token 变化的 block table 混进来。
+        paged = (self._paged_index_meta(ctx, x.shape[0])
+                 if getattr(self, "index_kv", None) is not None else None)
         for i in range(start, end):
             layer = extra.get(i) or self.layers[i]
             h = self.check_finite(f"layer{i}.input_norm", self.norm(x, layer.input_norm))
             q_lora = self.q_lora_of(layer, h)
             # MTP 层（层号 = num_hidden_layers）不在 kinds 表内，它自带 indexer。
             if (kinds[i] if i < len(kinds) else "full") == "full":
+                kv_buffer = self.index_kv[full] if getattr(self, "index_kv", None) else None
                 self.write_index_k(layer, h, positions, index_k[full], index_scale[full],
-                                   ctx.write_rows)
-                packed_k = index_k[full][ctx.pack_slots]
-                packed_scale = index_scale[full][ctx.pack_slots]
-                slots, lens = self.index_topk_for_context(
-                    layer, h, q_lora, positions, packed_k, packed_scale, visible, ctx)
+                                   ctx.write_rows, index_kv=kv_buffer)
+                if paged is not None:
+                    slots, lens = self._index_topk_paged(
+                        layer, h, q_lora, positions, paged, kv_buffer)
+                else:
+                    packed_k = index_k[full][ctx.pack_slots]
+                    packed_scale = index_scale[full][ctx.pack_slots]
+                    slots, lens = self.index_topk_for_context(
+                        layer, h, q_lora, positions, packed_k, packed_scale, visible, ctx)
                 full += 1
             # shared 层没有 indexer 权重，沿用上一个 full 层的 top-k（可能来自上一段）。
             attn = self.check_finite(
@@ -735,7 +744,8 @@ class Glm53Model:
         return flashinfer.rope.apply_rope_pos_ids(
             q, k, positions, interleave=True, rope_theta=self.config["rope_theta"])
 
-    def write_index_k(self, layer, x_norm, positions, index_k, index_scale, write_rows):
+    def write_index_k(self, layer, x_norm, positions, index_k, index_scale, write_rows,
+                      index_kv=None):
         # index-K 先写缓存再打分：DSA 的可见历史包含当前 token。
         import torch.nn.functional as F
 
@@ -751,6 +761,20 @@ class Glm53Model:
         k_fp8, k_scale = fp8_blockwise.per_token_group_quant(k_pe)
         index_k[write_rows] = k_fp8
         index_scale[write_rows] = k_scale.squeeze(-1)
+        if index_kv is not None:
+            # DeepGEMM paged MQA 读的是 page-major [K bytes | per-token scales]：
+            # 每页先放 page_size*head_dim 个 K 字节，再放 page_size*4 个 scale。
+            # 动态 tensor 不能当切片边界，这里用扁平偏移的二维散射。
+            page = self._paged_page
+            dim = head_dim
+            slot_page = write_rows // page
+            slot_off = write_rows % page
+            flat = index_kv.view(-1)
+            k_base = slot_page * self._paged_page_bytes + slot_off * dim
+            flat[k_base.unsqueeze(1) + self._paged_dim_arange] = k_fp8.view(torch.uint8)
+            s_base = (slot_page * self._paged_page_bytes + page * dim + slot_off * 4)
+            scale_bytes = k_scale.squeeze(-1).view(torch.uint8).reshape(-1, 4)
+            flat[s_base.unsqueeze(1) + self._paged_scale_arange] = scale_bytes
 
     def index_projection(self, layer, x_norm, q_lora, positions):
         # 三个缩放因子缺一不可：头门控的 n_heads**-0.5、softmax 的 head_dim**-0.5、q 的反量化 scale。
@@ -771,6 +795,51 @@ class Glm53Model:
         q_fp8, weights = self.index_projection(layer, x_norm, q_lora, positions)
         ks, ke = visible
         return self._mqa_logits(q_fp8, packed_k, packed_scale, weights, ks, ke)
+
+    def _paged_index_meta(self, ctx, rows):
+        # 仅图内的固定 quota 布局满足每请求连续 quota 槽位；其余情况回退 dense。
+        quota = getattr(ctx, "paged_quota", None)
+        if quota is None or rows <= 0 or ctx.pack_slots.numel() != rows * quota:
+            return None
+        page = self._paged_page
+        assert page == 64 and quota % page == 0, "paged MQA 只支持 64-token 页"
+        block_table = (ctx.pack_slots.view(rows, quota)[:, ::page] // page).to(
+            torch.int32).contiguous()
+        lengths = (ctx.ke - ctx.ks).to(torch.int32)
+        context_lens = lengths.view(rows, 1)
+        from agent_infer.kernels.fp8_blockwise import _deep_gemm
+
+        deep_gemm, _ = _deep_gemm()
+        schedule = deep_gemm.get_paged_mqa_logits_metadata(
+            context_lens, page, self._paged_num_sms)
+        return block_table, context_lens, lengths, schedule, quota
+
+    def _index_topk_paged(self, layer, x_norm, q_lora, positions, paged, index_kv):
+        # SGLang 生产 DSA indexer 的 paged MQA 路径：直接在 page-major 的
+        # [K|scale] 缓存上打分，避免每层 gather packed K 和 8 倍大的 logits。
+        import sgl_kernel
+
+        from agent_infer.kernels.fp8_blockwise import _deep_gemm
+
+        block_table, context_lens, lengths, schedule, quota = paged
+        q_fp8, weights = self.index_projection(layer, x_norm, q_lora, positions)
+        page = self._paged_page
+        dim = self.config["index_head_dim"]
+        kv = index_kv.view(index_kv.shape[0], page, 1, dim + 4)
+        deep_gemm, _ = _deep_gemm()
+        logits = deep_gemm.fp8_paged_mqa_logits(
+            q_fp8.unsqueeze(1), kv, weights, context_lens, block_table,
+            schedule, quota, clean_logits=False)
+        k = self.config["index_topk"]
+        assert k == 2048 and logits.shape == (lengths.shape[0], quota), \
+            "paged MQA 的 top-k/quota 契约不符合"
+        raw = sgl_kernel.fast_topk_v2(
+            logits.contiguous(), lengths, k,
+            row_starts=torch.zeros_like(lengths))
+        page_ids = block_table.gather(1, (raw.clamp(min=0) // page).long())
+        slots = torch.where(raw >= 0, page_ids * page + raw % page,
+                            torch.full_like(raw, -1))
+        return slots, lengths.clamp(max=k)
 
     def index_topk_for_context(self, layer, x_norm, q_lora, positions, packed_k,
                                packed_scale, visible, ctx):
@@ -1008,10 +1077,62 @@ class Glm53Model:
 
         return out, lse[:, :heads].float() * math.log(2.0)
 
+    def _sparse_mla_fa3_decode(self, q_abs, q_pe, latent, slot_indices, slot_lens):
+        # SGLang _forward_fa3_dsa 的 DCP decode 路径：每个 query 是一条 token 序列，
+        # 把已被 ownership 过滤并左紧凑的物理槽位视作 page_size=1 的页表。
+        # 仅使用原 BF16 latent，不做 Q padding 或独立的 FP8 KV shadow。
+        from sglang.kernels.ops.attention.flash_attention import flash_attn_with_kvcache
+
+        q_abs = q_abs.contiguous()
+        q_pe = q_pe.contiguous()
+        rows, heads, value_dim = q_abs.shape
+        dim = self.config["kv_lora_rank"]
+        rope_dim = self.config["qk_rope_head_dim"]
+        assert (value_dim, rope_dim, list(q_pe.shape)) == (
+            dim, 64, [rows, heads, rope_dim]), "FA3 DSA 的 Q 维度不符合契约"
+        # 这条实验路径只覆盖 BF16 latent 与当前 absorbed head 布局；不给其它缓存
+        # dtype 或 TP 配置静默落进 kernel 的机会。
+        assert (q_abs.dtype == q_pe.dtype == latent.dtype == torch.bfloat16), (
+            "FA3 DSA 候选只支持 BF16 q/latent")
+        assert 0 < heads <= 64 and 64 % heads == 0, f"FA3 DSA 不支持 heads={heads}"
+        assert not self.config.get("dcp_extend", False), (
+            "FA3 DSA 候选尚未验证 dcp_extend；请保持 dcp_extend=false")
+        assert latent.shape[1] == dim + rope_dim, "latent 末维必须为 [kv_lora|rope]"
+        kv = latent.unsqueeze(1)
+        num_blocks = kv.shape[0]
+        v_cache = kv[:, :, :dim].view(num_blocks, 1, 1, dim)
+        rope_cache = kv[:, :, dim:].view(num_blocks, 1, 1, rope_dim)
+        table = slot_indices.to(torch.int32).contiguous()
+        lengths = slot_lens.to(torch.int32)
+        cu_q = torch.arange(rows + 1, dtype=torch.int32, device=q_abs.device)
+        # 字面参数名沿用 SGLang；这里装载逐行 top-k offsets，而不是添加 KV。
+        cu_k = torch.cat((torch.zeros(1, dtype=torch.int32, device=q_abs.device),
+                          lengths.cumsum(0, dtype=torch.int32)))
+        result = flash_attn_with_kvcache(
+            q=q_pe, qv=q_abs, k_cache=rope_cache, v_cache=v_cache,
+            only_qv=False, page_table=table, cache_seqlens=lengths,
+            cu_seqlens_q=cu_q, cu_seqlens_k_new=cu_k, max_seqlen_q=1,
+            softmax_scale=self.config["qk_head_dim"] ** -0.5,
+            causal=True, softcap=0.0, return_softmax_lse=True,
+            # DCP 合并要求单 split 的自然对数 LSE。
+            num_splits=1)
+        out, lse = result[0], result[1].transpose(0, 1).contiguous().float()
+        assert out.shape == q_abs.shape and lse.shape == (rows, heads), (
+            "FA3 DSA 的输出/LSE 布局不符合 absorbed MLA 契约")
+        # 空 owner 的 kernel LSE 没有保证；在跨 rank 合并前建立统一零权 sentinel。
+        empty = lengths == 0
+        out.masked_fill_(empty[:, None, None], 0.0)
+        lse.masked_fill_(empty[:, None], float("-inf"))
+        return out, lse
+
     def _sparse_mla(self, q_abs, q_pe, latent, slot_indices, slot_lens, want_lse=False):
         # 每行 query 独立成 batch：无需 gather，且头数可随 TP 切分。
         import torch as _torch
 
+        if want_lse and os.environ.get("GLM53_FA3_DSA_DECODE") == "1":
+            # 实验后端只覆盖 DCP decode，仍要求已经过了 owner filtering/左紧凑。
+            # prefill 使用下面的原路径；不是把 q8 后端冒充为 BF16 FA3。
+            return self._sparse_mla_fa3_decode(q_abs, q_pe, latent, slot_indices, slot_lens)
         if os.environ.get("GLM53_FLASHMLA") == "1":
             return self._sparse_mla_flashmla(q_abs, q_pe, latent, slot_indices,
                                              slot_lens, want_lse)

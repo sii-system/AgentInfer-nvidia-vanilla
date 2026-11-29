@@ -143,15 +143,27 @@ def preflight(engine, profile):
                         "`bool(torch.isfinite(tensor).all())` 与 _sparse_mla 的 "
                         "`bool((kv_indices >= 0).all())` 会在图内同步")
 
-    # ---- 3) 稀疏 MLA：flashinfer plan 不可捕，必须走 flashmla_sparse ----
-    if os.environ.get("GLM53_FLASHMLA") != "1":
+    # ---- 3) 稀疏 MLA：flashinfer plan 不可捕，decode 必须走固定 shape 后端 ----
+    flashmla = os.environ.get("GLM53_FLASHMLA") == "1"
+    fa3_decode = (os.environ.get("GLM53_FA3_DSA_DECODE") == "1"
+                  and engine.dcp is not None)
+    if not flashmla and not fa3_decode:
         blockers.append(
-            "稀疏 MLA 必须走 flashmla_sparse（设 GLM53_FLASHMLA=1）："
+            "稀疏 MLA 必须走固定 shape 后端（flashmla_sparse：设 GLM53_FLASHMLA=1；"
+            "或 DCP decode 的 FA3：设 GLM53_FA3_DSA_DECODE=1）："
             "(a) flashinfer 0.6.2 的 BatchMLAPagedAttentionWrapper.plan() 内部对 "
             "qo_indptr/kv_indptr/kv_len_arr 各做一次 .to('cpu')，且 plan_info 在 host 侧算 → "
             "图内非法、也无法提到图外（kv_len 是图内才确定的）；"
             "(b) _sparse_mla 的 kv_indices 来自 `slot_indices[mask]` → 长度 data-dependent。"
-            "flashmla_sparse 直接吃 [rows,1,topk] 索引 + topk_length，无 plan、形状固定")
+            "固定 shape 后端直接吃 [rows,topk] 索引 + topk_length，无 plan")
+    elif fa3_decode:
+        warnings.append(
+            "DCP decode 实际走 FA3 sparse（GLM53_FA3_DSA_DECODE=1 优先于 FLASHMLA）；"
+            "prefill/混合批次仍由既有分支处理，不能用本图声明 FA3 覆盖 prefill")
+        if not flashmla:
+            warnings.append(
+                "未启用 GLM53_FLASHMLA：图中只有纯 decode 的 FA3；eager prefill/混合批次"
+                "会回到 flashinfer plan，只允许用于本 TP8 graph 专项验证")
 
     # ---- 4) MoE：grouped 每层一次 .item()；loop 同步+动态 shape ----
     force = os.environ.get("GLM53_MOE_FORCE")
@@ -285,6 +297,7 @@ class Glm53DecodeGraph:
             pack_slots=self.pack_slots, ks=self.ks, ke=self.ke,
             sample_rows=self.sample_rows,
             dcp_decode=self.engine.dcp is not None,
+            paged_quota=(p.quota if getattr(self.engine.model, "index_kv", None) else None),
         )
         # 每步 pinned staging（复用固定 pinned 张量；数量少，全部非阻塞 H2D）
         self._staging = {

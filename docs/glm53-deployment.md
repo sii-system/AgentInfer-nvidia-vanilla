@@ -864,9 +864,11 @@ decoding。固定 `GLM53_FLASHMLA=1`、Q replication decode-only、`max_batch_to
    16-token 文本均为 `Paris. Distance from Paris to London is 344 km, while distance from`。
    这只证明该条真实续写经两种 kernel 得到相同文本，不声称所有 logit 或所有 prompt
    都 bitwise 一致。与较旧 PP2 的 Lyon 参考分开记录，不混作同拓扑“对齐”。
-4. **同口径 SGLang 历史 flow 对照仍为 TTFT p90 6935ms / TPOT p90 335.51ms**。
-   其余 2627/37.93ms 数字不是这行的同口径基准。当前 TP8 仍未达到原 SLO
-   `<5000ms / <50ms`，也没有完成 c16 或 200-request 验收。
+4. 正式生产对照是 200-request、OSL 上限 1024、temperature 1.0 的 **no-spec**
+   SGLang b0（TP4×PP2×DCP4、FA3 DSA、HPC、decode CUDA graph）：TTFT p90 2627.23ms、
+   TPOT p90 37.93ms、194.82 tok/s、命中 89.54%、200 完成。另有 6935/335.51ms 的另一条
+   8-flow 历史记录，不能把它当成这一生产验收的对照。当前 TP8 的 c8/OSL 8 筛查尚未完成
+   c16 或 200-request 的正式同口径验收，仍未证明原 SLO `<5000ms / <50ms` 达标。
 
 诊断取舍：SGLang `sparse_mla_q8kv8_prefill_fwd` 在实测 SM90 后端上可做 FP8 q×kv，
 但同等 8192 rows / 64 heads / top-k2048 的独立 probe 只有 **1.11x**（4.212→3.788ms），
@@ -914,8 +916,10 @@ metadata-ready event 防止覆盖尚未消费的 H2D 源数据。启动时记录
 | **TP8 HPC + pure-decode Graph（staging 防护后）** | **12.88** | **12254.51** | **503.43** | **298.08** | **50873.67** |
 
 这些是 c8/OSL 8 筛查的实测，不是原 `<5000ms / <50ms` SLO 达标，也不替代 c16 或
-200-request、OSL 上限 1024 的验收。与同一 8-flow 的 SGLang 历史对照（TTFT p90 6935ms、
-TPOT p90 335.51ms）仍不能说达标；mean TPOT 的一项改善不能替代 p90 比较。
+200-request、OSL 上限 1024 的验收。正式生产对照是 200-request、temperature 1.0 的
+SGLang no-spec b0：TTFT p90 2627.23ms、TPOT p90 37.93ms。另有 6935/335.51ms 的不同
+8-flow 历史记录，不能外推为生产验收数字。本节仅验证同负载下 Graph 相对上一版的改善；
+mean TPOT 的一项改善不能替代 p90 比较，更不能用不同 workload 计算“超过 SGLang”的倍数。
 
 验证依据：
 
@@ -930,3 +934,54 @@ TPOT p90 335.51ms）仍不能说达标；mean TPOT 的一项改善不能替代 p
 
 限制仍是 TP8 单段、显式 quota、`pending_limit=1`、HPC + FlashMLA + packed DCP merge；
 PP graph、trace-replay 后端与超过 quota 的请求没有启用。原 SLO 验收仍需单独完成。
+
+### 19.6 DeepGEMM paged MQA：把 indexer 从每层 gather 改为直接读页缓存
+
+profile 显示 B8 decode graph 的 GPU 时间主要不在 MoE/attention 本体，而在 DSA indexer：
+
+- `deep_gemm::sm90_fp8_mqa_logits`：19.30ms / 21 次；
+- `at::native::vectorized_gather_kernel`：8.42ms / 22 次。
+
+原实现每层先把 8×81920 个 index-K 槽位 gather 成 packed 矩阵，再对完整 packed 列做 dense
+MQA logits。SGLang 的生产路径改成 **paged MQA logits**：index-K 与 per-token scale 存在
+page-major 的 132B/槽位缓冲里，直接传 `block_table + context_lens + schedule_meta`。
+本轮按该布局接入，并用 `GLM53_PAGED_MQA=1` 显式开启：
+
+- 现有 `index_k/index_scale` 保留给 prefill dense 路径和回退；
+- 额外分配 page-major `[K bytes | scales]` 联合缓冲（22 层，726.0 MiB/rank）；
+- 只在固定 quota 的纯 decode graph 中使用；prefill/混合批次仍走原 dense 路径；
+- 使用安装环境里的 `deep_gemm.fp8_paged_mqa_logits` 与
+  `get_paged_mqa_logits_metadata`，不拼接自造 kernel。
+
+独立布局探针（同一随机 latent/slot，scale=1）得到 paged 与 dense logits **逐位一致**；
+延迟从 **0.329ms 降到 0.016ms**（约 20×），且不再需要 8×81920 的 gather。
+
+真实 TP8/B8（完整模型、真实 C++ scheduler、正式 Engine）：
+
+| 指标 | packed + FlashMLA graph | paged MQA graph |
+|---|---:|---:|
+| 纯 graph replay | 65.26 ms | **37.29 ms** |
+| 真实 B8 decode step（median） | 67.66 ms | **39.99 ms** |
+| B8 采样 token 对照 | — | dense eager 与 paged graph **15 次 replay 全一致** |
+
+同负载 fresh-service c8、ISL 81920、OSL 8、seed 20261106：
+
+| 路径 | 总时长 | TTFT p90 | TPOT p90 | 总 token/s |
+|---|---:|---:|---:|---:|
+| packed Graph | 12.88 s | 12254.51 ms | 503.43 ms | 50873.67 |
+| **paged Graph** | **12.76 s** | **12259.07 ms** | **494.03 ms** | **51379.82** |
+
+c8/OSL 8 的 TPOT 仍被 prefill 排队主导，不能当稳态值；稳态应看真实 B8 decode step
+（paged 约 40ms）。这也不是 200-request/OSL 上限 1024 的正式验收，TTFT 仍未证明达标。
+paged 目前要求 page_size=64、纯 decode、`GLM53_PAGED_MQA=1`，并按固定 quota 的 graph
+窗口取 block table；eager 多长度请求仍回退 dense。
+
+同轮保留为非默认的负结果：
+
+- `GLM53_FA3_DSA_DECODE=1`：B8 graph 捕获成功且与 FA3 eager 逐 token 一致，但完整 c8
+  为 12.93s / TTFT p90 12279.61ms / TPOT p90 502.01ms，相比 packed 12.88s 没有可保留的
+  收益；生产 helper 的 FA3 路径也比 cached-padded FlashMLA 慢（0.0941ms 对 0.0501ms）。
+- `GLM53_DCP_RS_MERGE=1` + Graph：B8 可捕图且同 backend eager/replay 一致，但一次 c8 为
+  25.53s / TTFT p90 15805.99ms / TPOT p90 1038.80ms，显著变慢；默认继续 packed merge。
+- 对 `deep_gemm.fp8_paged_mqa_logits` 的接入只改变了 indexer 的路径，attention 仍是
+  FlashMLA、MoE 仍是 HPC；没有 speculative decoding 或 MTP draft。

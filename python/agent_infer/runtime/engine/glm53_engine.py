@@ -91,8 +91,12 @@ class Glm53Engine(Engine):
                 self.decode_graphs[size] = graph
         self.stream.synchronize()
         if self.rank == 0:
-            print(f"GLM decode graph captured sizes={list(self.decode_graphs)} quota={quota}",
-                  flush=True)
+            fa3_decode = (os.environ.get("GLM53_FA3_DSA_DECODE") == "1"
+                          and self.dcp is not None)
+            sparse = ("fa3_decode" if fa3_decode else
+                      "flashmla" if os.environ.get("GLM53_FLASHMLA") == "1" else "default")
+            print(f"GLM decode graph captured sizes={list(self.decode_graphs)} quota={quota} "
+                  f"sparse={sparse}", flush=True)
 
     def decode_graph_for(self, plan):
         if self.decode_graphs and all(t < 0 for t in plan.tokens):
@@ -125,6 +129,26 @@ class Glm53Engine(Engine):
         self.index_k = tuple(self.cache_pool.view(0, f"{i}.index_k") for i in full_entries)
         self.index_scale = tuple(self.cache_pool.view(0, f"{i}.index_scale")
                                  for i in full_entries)
+        if os.environ.get("GLM53_PAGED_MQA") == "1":
+            # DeepGEMM paged MQA 需要 page-major 的 [K|scale] 联合缓冲；现有
+            # index_k/index_scale 继续服务 prefill dense 路径与回退。
+            page = page_size_of(self.config)
+            dim = model["index_head_dim"]
+            device = self.index_k[0].device
+            self.model._paged_page = page
+            self.model._paged_page_bytes = page * (dim + 4)
+            self.model._paged_dim_arange = torch.arange(dim, device=device)
+            self.model._paged_scale_arange = torch.arange(4, device=device)
+            self.model._paged_num_sms = torch.cuda.get_device_properties(
+                device).multi_processor_count
+            self.model.index_kv = tuple(
+                torch.zeros((view.shape[0] // page, page * (dim + 4)),
+                            dtype=torch.uint8, device=device)
+                for view in self.index_k)
+            if self.rank == 0:
+                mir = sum(view.nbytes for view in self.model.index_kv) / 2 ** 20
+                print(f"GLM paged MQA buffer pages={page} layers={len(self.index_k)} "
+                      f"bytes={mir:.1f}MiB", flush=True)
 
     @staticmethod
     def _as_list(values):

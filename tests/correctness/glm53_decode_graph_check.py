@@ -101,10 +101,12 @@ MUST_BE_CLEAN = {
     ("glm53_model.py", "dense_mlp"), ("glm53_model.py", "slot_experts"),
     ("glm53_model.py", "hpc_experts"), ("glm53_model.py", "scale4"),
     ("glm53_model.py", "expert_slice"), ("glm53_model.py", "_sparse_mla_flashmla"),
+    ("glm53_model.py", "_sparse_mla_fa3_decode"),
     ("glm53_model.py", "norm"), ("glm53_model.py", "layer_kinds"),
     ("parallel.py", "local_public_kv"), ("parallel.py", "gather_q"),
     ("parallel.py", "merge_attention"),
     ("glm53_model.py", "index_topk_for_context"),
+    ("glm53_model.py", "_paged_index_meta"), ("glm53_model.py", "_index_topk_paged"),
     ("parallel.py", "_merge_attention_packed"), ("parallel.py", "_merge_attention_rs"),
 }
 
@@ -225,8 +227,15 @@ def check_sync_contract(verbose=True, paths=None):
     for key in ("hpc_experts", "grouped_experts", "slot_experts"):
         assert key in model["moe"]["calls"], f"moe 的 {key} 分支丢了"
     model_src = paths["model"].read_text()
-    for switch in ("GLM53_FLASHMLA", "GLM53_MOE_HPC", "GLM53_MOE_FORCE"):
+    for switch in ("GLM53_FLASHMLA", "GLM53_MOE_HPC", "GLM53_MOE_FORCE",
+                   "GLM53_FA3_DSA_DECODE"):
         assert switch in model_src, f"{switch} 开关丢了"
+    sparse_node = next(node for node in ast.walk(ast.parse(model_src))
+                       if isinstance(node, ast.FunctionDef) and node.name == "_sparse_mla")
+    sparse_body = ast.get_source_segment(model_src, sparse_node)
+    fa3_at = sparse_body.find("GLM53_FA3_DSA_DECODE")
+    flash_at = sparse_body.find("GLM53_FLASHMLA")
+    assert 0 <= fa3_at < flash_at, "FA3 分支必须在 FLASHMLA 之前，否则实际后端与日志不符"
     assert "force == \"slot\" and x.shape[0] == 1" in " ".join(model_src.split()), \
         "slot 路径的单行前提变了（:346），更新原型 preflight"
 
@@ -525,6 +534,11 @@ def check_preflight(verbose):
     assert any("单行" in x for x in b), b
     b, _ = blockers(eng, CaptureProfile("single", 8, 256), {"GLM53_MOE_HPC": "1"})
     assert any("flashmla" in x for x in b), b
+    dcp_eng = _stub_engine(dcp=type("DcpStub", (), {"size": 8})())
+    b, w = blockers(dcp_eng, CaptureProfile("single", 8, 256),
+                    {"GLM53_MOE_HPC": "1", "GLM53_FA3_DSA_DECODE": "1"})
+    assert not b, b
+    assert any("FA3" in x for x in w), w
     b, _ = blockers(eng, CaptureProfile("single", 8, 256), dict(GRAPH_ENV, GLM53_TRACE="1"))
     assert any("GLM53_TRACE" in x for x in b), b
     b, _ = blockers(eng, CaptureProfile("single", 8, 256),
@@ -569,13 +583,15 @@ def check_preflight(verbose):
 
     # 静态契约清单本身要自洽（quota/pack/代价估算）
     profile = CaptureProfile("single", 8, 4096)
-    graph = Glm53DecodeGraph(eng, profile, strict=False, metadata_only=True)
+    # 这一格刻意使用无效后端以便展示完整阻塞信号，不能依赖外部 shell 的可捕环境。
+    with mock.patch.dict(os.environ, {}, clear=True):
+        graph = Glm53DecodeGraph(eng, profile, strict=False, metadata_only=True)
     contract = graph.static_contract()
     assert contract["pack_capacity"] == 8 * 4096
     assert contract["pack_bytes_per_layer"] == 8 * 4096 * (128 + 4)
     assert contract["indexer_topk_scan_columns"] == 8 * 4096
     blocked = graph.describe()
-    assert "阻塞" in blocked and "pack" in blocked
+    assert "阻塞" in blocked and "pack" in blocked, blocked
     if verbose:
         print("[C] preflight gate OK：默认/HPC/slot/PP/TRACE/loop/size/quota 组合均按契约放行或拦截")
         print("    " + blocked.splitlines()[0])
