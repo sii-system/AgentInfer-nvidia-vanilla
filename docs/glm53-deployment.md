@@ -1121,3 +1121,33 @@ kernel；78 层约 1872 次 launch，对应约 5–6ms GPU 时间。
 B8 greedy token 与基线分叉，因此没有保留；最终版本必须是“顺序归约 + 减少转换 kernel”。
 该 merge 对 c16 也有同量级收益，但没有把 c16 的 TPOT 从 56.87ms 拉到 50ms 以下，
 所以 c16 仍不判定通过。
+
+### 19.11 最终 c8 回归（paged MQA + 增量页准备 + DCP merge）
+
+在 `ddc32e7` 和 `ee2104e` 之后，用生产默认配置
+`configs/glm53-tp8-dcp8.yaml`（TP8/DCP8、max_batch_size=8、paged MQA、HPC、FlashMLA、
+packed DCP merge）再次 fresh-service 跑同一 c8 正式负载：
+
+| 指标 | 19.7 第一版 | **最终回归** | SGLang b0 |
+|---|---:|---:|---:|
+| 完成 | 200/200 | **200/200** | 200/200 |
+| 总时长 | 1106.59 s | **1046.02 s** | — |
+| 输出 token | 193598 | **194559** | — |
+| Prefix 命中 | 93.28% | 93.28% | 89.54% |
+| TTFT mean / median / **p90** | 2023.19 / 1438.13 / 3625.76 | **2167.91 / 1404.74 / 4118.79** | — / — / **2627.23** |
+| TPOT mean / median / **p90** | 43.23 / 43.10 / 45.84 | **42.44 / 40.87 / 42.09** | — / — / **37.93** |
+| 输出吞吐 | 174.95 tok/s | **186.00 tok/s** | 194.82 tok/s |
+
+结论：
+
+- 最终配置仍然 **TTFT p90 4118.79 < 5000ms、TPOT p90 42.09 < 50ms，c8 SLO 双过**；
+- 相对第一版，TPOT p90 降低 3.75ms，输出吞吐提升 6.3%，总时长降低 5.4%；
+- 相对 b0 仍差 TTFT **1.57×**、TPOT **1.11×**、输出吞吐 **0.955×**。**仍未达到“不低于
+  SGLang b0”的目标**，不能把 c8 SLO 通过写成 parity 通过；
+- TTFT 的 p90 在两轮间有约 0.5s 波动（3625→4119ms），这与首会话冷启动、prefix 命中后
+  新请求的 prefill 排队有关；两轮都低于 5000ms，但这说明它是波动指标，不是固定收益；
+- c16 仍是 TTFT p90 2959.93ms 通过、TPOT p90 56.87ms 失败。当前没有同时满足 c8/c16
+  双 SLO 且对齐 b0 的配置。
+
+正式日志：`tmp/glm53-opt/traces/tp8-paged-formal-c8-c8-n200.log`（第一版）与
+`tmp/glm53-opt/tp8-paged-formal-c8-final-c8-n200.log`（最终回归）。
