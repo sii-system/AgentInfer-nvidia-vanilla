@@ -1278,7 +1278,8 @@ FP32 LSE，自己算 global LSE 与权重，再顺序乘累加。`merge_packed_v
 
 - **c8：TTFT p90 3124.06 < 5000ms、TPOT p90 38.22 < 50ms，SLO 双过**，且相对 §19.11
   全面变快（TPOT p90 −3.87ms、吞吐 +10.6%、总时长 −11.3%）；
-- **c16：TTFT p90 3537.94 < 5000ms、TPOT p90 48.15 < 50ms，双 SLO 首次达标**。TPOT
+- **c16：该轮 TTFT p90 3537.94 < 5000ms、TPOT p90 48.15 < 50ms 双过，但复跑为 50.19ms
+  （见 §19.15），因此只能算"压线"，不能写成稳定达标**。TPOT
   p90 51.15 → 48.15ms，p99 65.92 → 79.90ms（尾部更大，说明剩余风险在混批插入的尾部，
   而不在稳态 step）；
 - 该路径现在是**默认开启**（`GLM53_DCP_FUSED_MERGE=0` 可回退到 PyTorch 基线）；只在
@@ -1289,3 +1290,36 @@ FP32 LSE，自己算 global LSE 与权重，再顺序乘累加。`merge_packed_v
 - 正式日志：`tmp/glm53-opt/c16-formal-fused-lse-c16-n200.log`、
   `tmp/glm53-opt/c8-fused-lse-c8-n200.log`，profile 见
   `tmp/glm53-opt/b16-fused-lse-profile.log`。
+
+### 19.15 c16 复跑未复现达标：还缺的是每 token 的非 GPU 时间，不是单步 GPU 成本
+
+§19.14 的 c16 数字（TPOT p90 48.15ms）复跑一次是 **50.19ms**（200/200、615.81s、
+194025 token、TTFT p90 3539.65、TPOT mean/median/p90/p99 = 50.33/47.21/50.19/63.53）。
+两轮之间 TPOT 中位数差 0.8ms、p90 差 2ms，说明 **c16 目前是压线通过，不能写成稳定达标**；
+c8 不受影响（38.22ms，余量 11.8ms）。
+
+本轮为了找 c16 剩下的 2–4ms，先做了归因，结论和原先的猜测不同：
+
+1. **图外调度开销可忽略**。在真实引擎循环里分别计时 `scheduler.next()`+`finish()` 与
+   `forward_pp`+`sample`+`wait_result`：B16 纯 decode 下前者 mean **0.06ms**、median 0.03ms
+   （n=47）。调度器不是瓶颈。
+2. **B16 单步仍是 39.73ms**（mean 41.83、min 37.47；纯 replay 36.25ms）。所以"服务侧 TPOT
+   47–50ms"与"引擎单步 39.7ms"之间还有 **约 8–10ms/step** 的空隙，而 c8 上这个空隙接近 0
+   （TPOT 38.22 vs step 38.47）。这个不对称是本轮最重要的未解事实，下一步必须先量它。
+3. **每步的 `vectorized_gather_kernel` 625µs×7 不是稳态成本**。带 Python 栈的 profile 显示
+   这类 gather 都挂在 `graph.replay()` 下、且只出现在**混批 plan**里（dense indexer 的
+   `index_k[pack_slots]` 全窗口 gather + `sm90_fp8_mqa_logits` 1.21ms/层，约 38ms/plan）。
+   稳态 decoder step 里没有它，之前按窗口平均得到"4.56ms/step"是混批污染，不能用。
+4. **NCCL 旋钮是负结果**：`NCCL_PROTO=LL128` 让 B16 replay 从 36.25 变慢到 **39.32ms**；
+   `NCCL_ALGO=Tree` 在该环境直接起不来。NCCL 仍占每步 7.97ms（AllReduce 157 次 4.21ms +
+   AllGather 79 次 3.76ms），但小消息下换协议/算法只会更慢。
+
+因此 c16 的下一步不是继续压 kernel，而是先回答"每 token 那 8–10ms 在哪"：候选是服务层
+每 token 的串行路径（SSE 写出、tokenizer/detokenizer 往返、usage 记账）或 B8/B16 的
+CUPTI 计时偏差。量它需要给引擎循环加**默认关闭**的逐步计时开关（沿用 `GLM53_*` 门控，
+不改变数值与调度），拿到数据后再决定改服务层还是改 GPU 路径。
+
+负结果与日志：`tmp/glm53-opt/c16-repeat-lse-c16-n200.log`（复跑）、
+`tmp/glm53-opt/b16-loopgap.log`（图外开销）、`tmp/glm53-opt/trace-b16-stack.json`
+与 `tmp/glm53-opt/analyze_gather.py`（gather 归因）、`tmp/glm53-opt/b16-nccl-ab.log`
+（NCCL A/B）。
