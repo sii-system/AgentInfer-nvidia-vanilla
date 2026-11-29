@@ -1181,8 +1181,8 @@ packed DCP merge）再次 fresh-service 跑同一 c8 正式负载：
 8 次原地加 → 写回」的多 kernel 链，B16 每步要重复 78 层。这里把这段链整体换成
 [kernels/dcp_merge.py](../python/agent_infer/kernels/dcp_merge.py) 的
 `merge_packed_v`：一个 program 处理一行某 rank 的 head，从 packed 缓冲直接按 BF16 读 V，
-按 rank 顺序累加后写回。**LSE 与 weights 仍由 PyTorch 计算**，避免把已验证的 `logsumexp`
-数值行为一起改坏。开关 `GLM53_DCP_FUSED_MERGE=1`，默认关闭。
+按 rank 顺序累加后写回。这个版本仍由 PyTorch 计算 LSE 与 weights（§19.14 才把 LSE 也
+收进 kernel），开关 `GLM53_DCP_FUSED_MERGE=1`。
 
 数值上踩了三个坑，全部靠逐位对照定位，没有一次用“误差很小”放行：
 
@@ -1231,3 +1231,61 @@ packed DCP merge）再次 fresh-service 跑同一 c8 正式负载：
 NCCL AllGather 3.60 / AllReduce 3.45ms，另有 `vectorized_elementwise_kernel` 每步约
 1708 次启动。融合 kernel 自己已无可压空间，剩余手段是把 LSE/weights 也并进 kernel，
 或查清 MQA logits 为什么是按 `cuLaunchKernelEx` 出图执行。
+
+### 19.14 把 logsumexp/权重也并进 kernel：c16 双 SLO 达标，c8 同时变快
+
+§19.13 之后 B16 还有 1.15ms 的 p90 缺口。按 launch 计数定位：trace 里每步恰好 78 次
+（=78 层）的 kernel 里有 4 个 `at::native::reduce_kernel`、`AUnaryFunctor`
+（sub/exp）、`log_kernel`、`nan_to_num`、`bitwise_*` 等，合计约 **1.9ms/step**——它们
+全是 `torch.logsumexp` + `nan_to_num(exp(...))` 链，也就是 §19.13 特意留在 PyTorch 里的
+那段。于是把 LSE 也收进同一个 kernel：从 packed 尾部的 int32 word 取回每个 rank 的
+FP32 LSE，自己算 global LSE 与权重，再顺序乘累加。`merge_packed_v` 现在只需要
+`(gathered, rank, local_heads)`。
+
+要把这段搬进 kernel 又保持逐位一致，有两个不能猜的地方，都是实测定位的：
+
+1. **exp 必须用 libdevice**。Triton 3.8 的 `tl.exp` 走近似指令，65536 个样本里只有
+   33690 个与 PyTorch 的 `expf` 逐位相同；`libdevice.exp` 是 65536/65536。
+   `tl.log` 本身就是逐位一致的，也一并改成 `libdevice.log` 以明确来源。
+2. **PyTorch 的 `sum(dim=0)` 不是串行累加**。DCP size=8 时串行、完全二叉树、
+   2 路累加器全都对不上（分别 231/215/204 个 1-ulp 差异）；实测是 **4 路分组累加器**
+   （第 i 个累加器收 rank ≡ i (mod 4)，组内按 rank 递增串行），再串行合并
+   `((acc0+acc1)+acc2)+acc3`，这个结构在 size 1/2/4/8 上全部逐位相等。kernel 按这个
+   结构写，不按“看起来更自然”的串行写。
+
+门禁与实测：
+
+- `tests/correctness/glm53_dcp_fused_merge_check.py`（单卡、无权重/NCCL）：size 1/2/4/8、
+  rows 1/8/16、首尾 rank、`local_heads=4`、全 `-inf` 行、只有 rank0 可见的行，
+  global LSE 与 BF16/FP32 输出全部 **bitwise 相等**；
+- 真实 TP8/B8 eager-vs-graph 的 15 步 token 矩阵与 §19.13 基线（原 PyTorch
+  logsumexp 路径）**逐 token 完全相同**；
+- B16 纯 graph replay **38.80 → 36.71ms**，含主机准备的 step median **39.78 → 38.20ms**。
+
+正式压测（fresh service，200 请求，OSL 上限 1024，temp 1.0，seed 20261106）：
+
+| 指标 | c8 §19.11（无融合） | **c8 + §19.14** | c16 §19.13 | **c16 + §19.14** |
+|---|---:|---:|---:|---:|
+| 完成 | 200/200 | **200/200** | 200/200 | **200/200** |
+| 总时长 | 1046.02 s | **927.75 s** | 632.68 s | **617.34 s** |
+| 输出 token | 194559 | 190851 | 193626 | 197509 |
+| Prefix 命中 | 93.28% | 93.28% | 93.28% | 93.28% |
+| TTFT mean / median / **p90** | 2167.91 / 1404.74 / 4118.79 | **1633.24 / 857.67 / 3124.06** | 3034.28 / 2336.50 / 3029.03 | **3099.82 / 2601.03 / 3537.94** |
+| TPOT mean / median / **p90** | 42.44 / 40.87 / 42.09 | **36.84 / 37.05 / 38.22** | 49.24 / 47.95 / 51.15 | **47.00 / 46.04 / 48.15** |
+| 输出吞吐 | 186.00 tok/s | **205.71 tok/s** | 306.04 tok/s | **319.93 tok/s** |
+
+结论：
+
+- **c8：TTFT p90 3124.06 < 5000ms、TPOT p90 38.22 < 50ms，SLO 双过**，且相对 §19.11
+  全面变快（TPOT p90 −3.87ms、吞吐 +10.6%、总时长 −11.3%）；
+- **c16：TTFT p90 3537.94 < 5000ms、TPOT p90 48.15 < 50ms，双 SLO 首次达标**。TPOT
+  p90 51.15 → 48.15ms，p99 65.92 → 79.90ms（尾部更大，说明剩余风险在混批插入的尾部，
+  而不在稳态 step）；
+- 该路径现在是**默认开启**（`GLM53_DCP_FUSED_MERGE=0` 可回退到 PyTorch 基线）；只在
+  2 的幂 DCP size 上启用，奇数 size 继续走基线，因为逐位契约只在那几个 size 上验证过；
+- 相对 SGLang b0（TP4×PP2×DCP4）：TPOT p90 38.22 vs 37.93（1.008×）、吞吐
+  205.71 vs 194.82（**1.056×，反超**）、TTFT p90 3124.06 vs 2627.23（1.19×，仍落后）。
+  拓扑仍不同，不能写成 parity；
+- 正式日志：`tmp/glm53-opt/c16-formal-fused-lse-c16-n200.log`、
+  `tmp/glm53-opt/c8-fused-lse-c8-n200.log`，profile 见
+  `tmp/glm53-opt/b16-fused-lse-profile.log`。
