@@ -1151,3 +1151,26 @@ packed DCP merge）再次 fresh-service 跑同一 c8 正式负载：
 
 正式日志：`tmp/glm53-opt/traces/tp8-paged-formal-c8-c8-n200.log`（第一版）与
 `tmp/glm53-opt/tp8-paged-formal-c8-final-c8-n200.log`（最终回归）。
+
+### 19.12 c16 调度/前端负结果：prefill 节流与 detokenizer 都不是解
+
+为把 c16 TPOT 从 56.87ms 收到 50ms 以下，验证了三条服务路径候选，全部失败并撤回：
+
+1. **`isolate_decode=true`**（c16、OSL 256）：单请求 TPOT 降到 **31.7ms**，说明 B16
+   decode 本身足够快；但 decode 组排空前新请求拿不到 prefill，前 16 个请求 TTFT 从
+   8.1s 线性涨到 **128.6s**，TTFT 不可能过 5s。
+2. **prefill 节流 v1**（每 K=40 个含 decode 的 plan 才允许一次 prefill，首批也受控）：
+   TPOT 降到约 50.8ms，但首批 16 个请求的 prefill 被串行推迟，TTFT 涨到 20–38s；
+   不可接受。
+3. **饱和后节流 v2**（只有 decode 批真排满 `max_batch` 后才节流）：c16/OSL256/50 请求
+   实测 TTFT mean 16.71s / p90 **22.68s**、TPOT median 50.97ms / p90 **70.42ms**。
+   backlog 中的新请求每个还要再等 K 步，TTFT 累计爆炸，TPOT p90 反而比不节流更差。
+
+前端 CPU 采样（c16 服务、200/OSL64）显示 `infer_detokenizer` 约 **≤2% 单核**，
+`infer_router` 接近 0；瓶颈不是 detokenizer/Router CPU，而是 **prefill 与 decode 的
+调度耦合**。因此当前没有“只改配置或节流”就能同时满足 c16 TTFT/TPOT 的方案。
+
+所有调度器改动（`prefill_interval`、`saturated_`、C++ 测试与绑定）已完整撤回，
+`git diff` 为空，生产路径仍是 §19.11 的已验收配置。下一轮若继续 c16，只能走两条路：
+(a) 真正的 prefill/decode 流水或独立 prefill 资源，避免混批摊销；
+(b) 继续压 B16 decode 的 GPU step 与每 token 服务固定开销。不能再靠延迟 prefill 赌 SLO。
