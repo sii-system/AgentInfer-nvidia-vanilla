@@ -68,6 +68,11 @@ class DcpPartition:
         global_lse = torch.logsumexp(lses, dim=0)
         weights = torch.nan_to_num(
             torch.exp(lses - global_lse), nan=0.0, posinf=0.0, neginf=0.0)
+        if os.environ.get("GLM53_DCP_FUSED_MERGE") == "1":
+            from agent_infer.kernels.dcp_merge import merge_packed_v
+            return merge_packed_v(
+                gathered[..., :-1].view(torch.bfloat16), weights,
+                self.rank, self.local_heads)
         # 一次完成 [size, B, heads, dim] 的 BF16→FP32 转换，再按 rank 顺序做
         # 乘法与原地加法：保留原实现的 float32 舍入顺序，避免把归约改成树形后
         # 在 greedy 近 tie 上分叉。
