@@ -1323,3 +1323,51 @@ CUPTI 计时偏差。量它需要给引擎循环加**默认关闭**的逐步计�
 `tmp/glm53-opt/b16-loopgap.log`（图外开销）、`tmp/glm53-opt/trace-b16-stack.json`
 与 `tmp/glm53-opt/analyze_gather.py`（gather 归因）、`tmp/glm53-opt/b16-nccl-ab.log`
 （NCCL A/B）。
+
+### 19.16 c16 的 8ms 缺口已定量：prefill 占 26% 墙钟，TPOT 由吞吐决定
+
+§19.15 留下的"服务侧 TPOT 比引擎单步多 8–10ms"本轮量清楚了。给 rank worker 加了
+**默认关闭**的逐步计时（`GLM53_STEP_TRACE=1`，只在 rank0 记 `FORWARD/SAMPLE/RETIRE`
+的入队、执行、回写时戳与 plan 形状，不参与任何决策，默认零开销），在真实 c16 服务上
+取 3999 个 step：
+
+| 量 | 值 |
+|---|---|
+| 全部 step 间隔 | mean 47.97 / median 35.95 / p90 36.45ms |
+| **纯 decode step**（3930 个） | **mean 36.04 / median 35.95 / p90 36.42ms** |
+| **prefill step**（69 个） | **mean 727.37 / median 737.12 / p90 765.92ms** |
+| prefill 占墙钟 | **26.2%** |
+| `forward` 主机提交 | median **1.11ms**（提交后异步返回） |
+| `sample`+`retire`（等 GPU） | median **34.56ms** |
+| 命令等待 `cmd_wait` | median 0.01ms |
+
+四条结论，都推翻了先前文档里的猜测：
+
+1. **decode step 只有 35.95ms**，不是 CUPTI 下看到的 39.7ms——带 profiler 会抬高单步，
+   所以后续单步结论必须用 `GLM53_STEP_TRACE` 而不是 profiler trace。
+2. **调度器、SSE、tokenizer 都不是瓶颈**：`cmd_wait` 0.01ms、`forward` 提交 1.11ms，
+   时间全在 `sample+retire` 等 GPU（34.56ms），与 decode step 一一对应。
+3. **TPOT 由吞吐决定**：`TPOT × 吞吐 ≈ 并发`。c8 = 38.22 × 205.71 = 7.9 ≈ 8；c16 =
+   44.97 × 302.49 = 13.6 ≈ 16（差值来自启动/收尾）。所以降低 TPOT 没有捷径，只有提高
+   吞吐。
+4. **c16 的缺口全部来自 prefill 打断**：prefill 只占 1.7% 的 step，却占 26.2% 墙钟，
+   因为一个 8192 行的 prefill 块会让 16 个并发请求同时停 737ms。按本轮数据去掉这部分
+   干扰后墙钟从 199s 降到 141s，等效吞吐 302 → **435 tok/s**，TPOT 从 45ms 降到
+   **约 37ms**。这就是 c16 剩余空间的全部来源。
+
+同轮验证的两个"看起来能省"的旋钮都是负结果：
+
+- **加大 prefill 块**（`max_batch_tokens` 8192 → 16384）：prefill 步 69 → 64、单块
+  737 → 721ms、墙钟占比仍 **26.0%**，`TPOT p90` 46.00 → 44.93（60 请求口径下的噪声）。
+  prefill 总成本固定，块大小只改变切分，不改总量。
+- **复算 §19.13 的"`vectorized_gather` 4.56ms/step"**：带栈 profile 证明它只出现在
+  **混批 plan**（dense indexer 全窗口 gather），稳态 decode step 里没有。
+
+因此 c16 下一步只有一条有量级收益的路：**让 prefill 与 decode 真正重叠**（或等价地把
+8192 行 prefill 切块、填进 decode step 的 GPU 空档），它需要实例执行器允许两个 forward
+在飞（当前 `pending_limit: 1` 且 `cpp/executor/instance_executor.cpp` 状态机单飞），
+属于运行时结构改动，不是 kernel 或配置能换来的。按上面的定量，这条路对 c16 的期望收益
+是 **7–8ms TPOT**，对 c8 约 1.5ms。
+
+日志：`tmp/glm53-opt/c16-steptrace3.run.log`（含逐 step 统计）、
+`tmp/glm53-opt/c16-chunk16k.run.log`（大块负结果）。
