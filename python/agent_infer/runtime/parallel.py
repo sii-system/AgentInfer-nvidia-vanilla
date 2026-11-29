@@ -64,15 +64,18 @@ class DcpPartition:
         gathered = torch.empty((self.size, *packed.shape), dtype=torch.int32,
                                device=out.device)
         dist.all_gather_into_tensor(gathered, packed, group=self.group)
+        # 融合 kernel 的数值契约只在 2 的幂 size 上逐位验证过（生产拓扑是 DCP8/TP8，
+        # 单实例是 1）；其它 size 继续走下面的 PyTorch 基线，不拿未验证的舍入上线。
+        if (os.environ.get("GLM53_DCP_FUSED_MERGE", "1") == "1"
+                and self.size & (self.size - 1) == 0):
+            # 只给 kernel 全 rank 的 packed 缓冲：logsumexp/权重/顺序累加都在里面
+            # 一次算完，不再每层付一串 PyTorch 小 kernel。
+            from agent_infer.kernels.dcp_merge import merge_packed_v
+            return merge_packed_v(gathered, self.rank, self.local_heads)
         lses = gathered[..., -1].contiguous().view(torch.float32)
         global_lse = torch.logsumexp(lses, dim=0)
         weights = torch.nan_to_num(
             torch.exp(lses - global_lse), nan=0.0, posinf=0.0, neginf=0.0)
-        if os.environ.get("GLM53_DCP_FUSED_MERGE") == "1":
-            from agent_infer.kernels.dcp_merge import merge_packed_v
-            return merge_packed_v(
-                gathered[..., :-1].view(torch.bfloat16), weights,
-                self.rank, self.local_heads)
         # 一次完成 [size, B, heads, dim] 的 BF16→FP32 转换，再按 rank 顺序做
         # 乘法与原地加法：保留原实现的 float32 舍入顺序，避免把归约改成树形后
         # 在 greedy 近 tie 上分叉。
