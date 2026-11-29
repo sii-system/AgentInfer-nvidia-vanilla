@@ -972,9 +972,18 @@ page-major 的 132B/槽位缓冲里，直接传 `block_table + context_lens + sc
 | **paged Graph** | **12.76 s** | **12259.07 ms** | **494.03 ms** | **51379.82** |
 
 c8/OSL 8 的 TPOT 仍被 prefill 排队主导，不能当稳态值；稳态应看真实 B8 decode step
-（paged 约 40ms）。这也不是 200-request/OSL 上限 1024 的正式验收，TTFT 仍未证明达标。
-paged 目前要求 page_size=64、纯 decode、`GLM53_PAGED_MQA=1`，并按固定 quota 的 graph
-窗口取 block table；eager 多长度请求仍回退 dense。
+（paged 约 40ms）。fresh-service c8/OSL 64 的最后一个 batch TPOT 收敛到 **44.8ms**
+（packed 为 73.6ms），整轮 mean/p90 为 69.38/92.22ms；后者仍包含同轮前段 prefill 等待，
+不能替代 1024-token 正式验收。这也不是 200-request/OSL 上限 1024 的正式验收，TTFT 仍未
+证明达标。paged 目前要求 page_size=64、纯 decode、`GLM53_PAGED_MQA=1`，并按固定 quota
+的 graph 窗口取 block table；eager 多长度请求仍回退 dense。
+
+200-request、c8、OSL 8、fresh-service、seed 20261106 的 TTFT 分布（paged）：
+
+- TTFT p90 **4259.22ms**、mean 3256.52ms、p50 3131.72ms、p99 11569.04ms；
+- prefix cache 命中 **93.28%**，200/200 成功，总时长 134.52s；
+- 这是 200 请求下的 TTFT 诊断，**不是** OSL 上限 1024 的正式验收；TPOT p90 536.98ms
+  是每请求只有 8 个 token、持续有新请求 prefill 的排队主导值，不能当稳态。
 
 同轮保留为非默认的负结果：
 
@@ -985,3 +994,33 @@ paged 目前要求 page_size=64、纯 decode、`GLM53_PAGED_MQA=1`，并按固�
   25.53s / TTFT p90 15805.99ms / TPOT p90 1038.80ms，显著变慢；默认继续 packed merge。
 - 对 `deep_gemm.fp8_paged_mqa_logits` 的接入只改变了 indexer 的路径，attention 仍是
   FlashMLA、MoE 仍是 HPC；没有 speculative decoding 或 MTP draft。
+
+### 19.7 正式 c8 验收结果：SLO 双过，但仍慢于 SGLang b0
+
+paged Graph 在 **fresh service** 上按正式负载实测（`benchmark_serving.py`，completions
+endpoint，200 请求，ISL 81920 = 73728 共享前缀 + 8192 随机尾，output 上限 1024，
+temperature 1.0，request-rate inf，max-concurrency 8，seed 20261106）：
+
+| 指标 | AgentInfer paged Graph | SGLang b0（同负载历史对照） |
+|---|---:|---:|
+| 完成 | **200/200** | 200/200 |
+| 总时长 | 1106.59 s | — |
+| 输出 token | 193598（平均 968） | — |
+| Prefix cache 命中 | 93.28% | 89.54% |
+| TTFT mean / median / **p90** / p99 | 2023.19 / 1438.13 / **3625.76** / 11572.50 ms | — / — / **2627.23** / — |
+| TPOT mean / median / **p90** / p99 | 43.23 / 43.10 / **45.84** / 52.00 ms | — / — / **37.93** / — |
+| 输出吞吐 | 174.95 tok/s | 194.82 tok/s |
+
+结果：**TTFT p90 < 5000ms 且 TPOT p90 < 50ms，本仓同负载 SLO 双过**。但相对 b0 仍是
+TTFT **1.38×**、TPOT **1.21×**、输出吞吐 **0.90×**，所以“不低于 SGLang”尚未达成，不能
+把本表当成 parity 证据。b0 是 TP4×PP2×DCP4、FA3 DSA、Triton/CUDA custom 深水路径；本仓
+是 TP8×DCP8 单段、FA3 decode 未默认、prefill 仍 FlashMLA + dense indexer，两者不是同一
+执行结构。
+
+初步归因（待 profile 验证，不作为已证实收益）：prefill 的索引器在每个 TP rank 完整复制
+（32 head、全列），以及 FlashMLA sparse 把 8 个本地 head 补到 64 head，都是按 rank
+放大的固定浪费；decode 侧 paged MQA 已把 B8 纯 graph replay 降到 37.29ms，剩余差距主要
+不在 decode kernel。下一轮只在环境开关后做 prefill 实验，默认生产配置仍是本表配置。
+
+正式日志：`tmp/glm53-opt/traces/tp8-paged-formal-c8-c8-n200.log`。该结果不声明在
+c16、不同 temperature 或不同 endpoint 下同样成立。
