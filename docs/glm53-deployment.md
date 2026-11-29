@@ -1059,3 +1059,46 @@ paged decode 的新 trace 也说明 indexer 已不是 decode 热点：剩余 GPU
 插入和 host/streaming 开销，而不是 decode kernel 本身。若要把 TTFT 也压到 b0 的
 2627ms 量级，下一步需要真正的 PP2 流水重叠（每卡 41/37 层、段间 p2p），不是再加一个
 单 kernel 开关；该改动在共享运行时，本轮未做，也不声明可达。
+
+### 19.9 c16：修复 decode 图的主机页表展开后 TTFT 通过、TPOT 仍差 7ms
+
+把 c16 的 `max_batch_size` 和 graph 上限扩到 16（临时配置
+`tmp/glm53-opt/glm53-tp8-dcp8-b16.yaml`，不进入生产默认）后，c16 的第一次正式尝试
+TPOT 约 80ms。定位发现 B16 的纯 graph replay 只有 **43.7ms**，但 `Glm53DecodeGraph.prepare`
+每步都把 `16 × 81920` 个槽位从页号展开成 Python int 列表（约 1.31M int），再做前缀比较；
+这一段 host 开销约 80ms，和 GPU 串行后把 step 推到 123ms。
+
+修复：prepare 直接比较**页号列表的前缀**，只展开新增页（稳态每 64 token 才新增一页，
+每步约 1k int），其余页表状态不再物化。验证包括：
+
+- 静态契约 [B] 的 60 组随机页表/配额/多步 decode：配额窗口与紧凑布局逐槽位一致；
+- 真实 TP8/B8 eager vs graph：15 次 replay 的 token 与修复前完全相同；
+- B16 + 81920 上下文的真实 step：mean/median/min 从 **132.84/123.21/121.08ms** 降到
+  **61.35/45.56/44.78ms**，纯 replay 43.74ms（mean 的唯一大值来自首步整表写入）。
+
+fresh-service c16 正式跑（200 请求、OSL 上限 1024、temperature 1.0、seed 20261106）：
+
+| 指标 | c16 修复后 |
+|---|---:|
+| 完成 | 200/200 |
+| 总时长 | 686.84 s |
+| 输出 token | 189250（平均 946） |
+| Prefix cache 命中 | 93.28% |
+| TTFT mean / median / **p90** / p99 | 2797.05 / 2217.87 / **2959.93** / 17182.09 ms |
+| TPOT mean / median / **p90** / p99 | 56.23 / 53.83 / **56.87** / 95.45 ms |
+| 输出吞吐 | 275.54 tok/s |
+
+结论：c16 **TTFT p90 已过（2959.93 < 5000）**，但 **TPOT p90 56.87ms 仍超过 50ms**，
+所以 c16 不判定 SLO 通过。晚段 batch 缩小后单请求 TPOT 已降到 40–47ms；p90 的超出来自
+16 路并发时的 decode step（约45–51ms）、HTTP streaming/前端每 token 固定开销，以及
+mid-group 新请求 prefill 插入。没有 speculative decoding；c16 生产默认仍是
+`max_batch_size=8`，本节的 B16 只是验收实验。
+
+主机页表修复已单独提交 `ddc32e7`；它同时降低 c8 的每步 host 开销，但 c8 的正式表仍是
+§19.7 的保守数字，不因这次修复改写。
+
+另试 `isolate_decode=true`（c16、OSL 256）作为“先排空 decode 再做 prefill”的调度取舍：
+单请求 TPOT 降到 **33.4ms**，但 decode 组排空前新请求完全拿不到 prefill，前 16 个请求的
+TTFT 从 8.1s 线性涨到 **128.6s**，p90 必然远超 5s，因此不采用。c16 要同时满足 TTFT 和
+TPOT，需要在中间的调度策略（prefill 与 decode 分组但不禁用）或前端每 token 开销上继续
+优化，本轮没有可交付的达标配置。
