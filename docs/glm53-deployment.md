@@ -1602,3 +1602,24 @@ fresh service 启动日志显示两段各捕获一张 `('pp_head', 1)` / `('pp_t
   PP socket、采样、MTP draft 和 HTTP。
 - 宽度 1 的首 token/额度尾步在选图时显式回退 eager，避免把 `qo_indptr=[0,1]`
   错套进 width=2 图；这是本轮服务第一次运行抓到的实际回归。
+
+### 21.7 B1 服务级图收益：TPOT 149.55 → 68.36ms
+
+fresh service，短上下文 ISL 1024（前缀 512）、OSL 64、单请求、greedy，同一
+临时配置的图路径与目标配置 eager 路径对照：
+
+| 指标 | eager | PP head/tail graph |
+|---|---:|---:|
+| TPOT mean / p90 | 143.53 / **149.55 ms** | 66.37 / **68.36 ms** |
+| decode step 中位 | 162.43 ms | **68.10 ms** |
+| stage0 forward_exec 中位 | 78.84 ms | **16.94 ms** |
+| stage1 sample+retire 中位 | 83.34 ms | **50.88 ms** |
+| 输出吞吐 | 5.39 tok/s | **9.39 tok/s** |
+
+- 服务端到端 **TPOT 2.19×、输出吞吐 1.74×**；forward 本身约 **4.65×**。
+- 图的剩余成本已经转移到 `sample+retire=50.9ms`，其中含 stage1 tail replay、
+  PP socket、MTP draft、采样与退休；仅靠 forward 图已经接近上限。
+- 仍是 B1/短上下文/quota 4096，不是 c8/c16 或 81920 验收；多请求需要更多图桶，
+  且长上下文 quota 的显存/捕获时间还没测。
+- 下一步顺序：扩 `requests=8/16` 图桶并测并发图内存；若并发图成立，再针对
+  sample+MTP draft 做图外/图内拆分，不能把 B1 的 2.19× 外推成 c8/c16 结论。
