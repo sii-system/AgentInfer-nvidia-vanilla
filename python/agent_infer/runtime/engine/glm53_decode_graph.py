@@ -282,7 +282,10 @@ class Glm53DecodeGraph:
         p = self.profile
         self.device = "cuda"
         self.tokens = torch.full((p.size,), -1, dtype=torch.int64, device=self.device)
-        self.sources = torch.arange(p.size, dtype=torch.int64, device=self.device)
+        # 捕获预热时 sources 还没被真实 plan 覆盖；last_sampled_tokens 只有
+        # max_requests 行，必须取模，否则 width=2、B>max_requests/2 会越界。
+        self.sources = (torch.arange(p.size, dtype=torch.int64, device=self.device)
+                        % self.engine.config["max_requests"])
         self.positions = torch.zeros(p.size, dtype=torch.int32, device=self.device)
         self.write_rows = torch.zeros(p.size, dtype=torch.int64, device=self.device)
         self.sample_rows = torch.arange(p.size, dtype=torch.int64, device=self.device)

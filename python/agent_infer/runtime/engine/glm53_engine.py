@@ -34,6 +34,12 @@ class Glm53Engine(Engine):
                     "MTP decode graph 当前只支持 PP2 两段图"
                 assert config.get("fa3_dsa_decode", False) and config.get("dcp_size", 1) > 1, \
                     "MTP graph 必须走 FA3+DCP 固定形状 sparse MLA"
+                sizes = config.get("decode_graph_batch_sizes",
+                                   [config["max_batch_size"]])
+                if any(int(size) > 1 for size in sizes):
+                    assert os.environ.get("GLM53_PP_GRAPH_ALLOW_MULTI") == "1", (
+                        "MTP PP 图多请求桶仍会在真实并发下卡住（c16 1/16 后超时）；"
+                        "只有显式 GLM53_PP_GRAPH_ALLOW_MULTI=1 才允许实验")
             assert os.environ.get("GLM53_FLASHMLA", "0") == "0", (
                 "PP2+TP4+DCP4+MTP 必须显式设置 GLM53_FLASHMLA=0："
                 "FlashMLA verify 当前未达到同拓扑 greedy 对照")
