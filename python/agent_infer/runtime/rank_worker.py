@@ -136,7 +136,8 @@ class VanillaDPTPRankWorker(RankWorker):
     def run(self, controller):
         from agent_infer._runtime import Operation
 
-        trace = (StepTrace() if self.context.rank == 0
+        trace = (StepTrace(int(os.environ.get("GLM53_STEP_TRACE_INTERVAL", "400")))
+                 if self.context.rank == 0
                  and os.environ.get("GLM53_STEP_TRACE") == "1" else None)
         controller.ready()
         try:

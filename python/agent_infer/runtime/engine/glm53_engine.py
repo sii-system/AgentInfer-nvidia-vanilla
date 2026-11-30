@@ -16,6 +16,10 @@ class Glm53Engine(Engine):
 
     def __init__(self, config, rank=0, world=1, group=None):
         self.config, self.rank, self.world, self.group = config, rank, world, group
+        # 把运行时的后端选择带进模型配置；配置文件可在目标拓扑固定启用 FA3，
+        # 环境变量仍保留为显式实验开关。
+        self.config["model_config"].setdefault(
+            "fa3_dsa_decode", bool(config.get("fa3_dsa_decode", False)))
         # 第一版服务闭环只接 SGLang 的 single-step MTP/top-k=1：
         # 每轮 target verify 最多接受一个草稿 token、再产出一个 target token。
         self.speculative_width = config.get("speculative_width", 1)

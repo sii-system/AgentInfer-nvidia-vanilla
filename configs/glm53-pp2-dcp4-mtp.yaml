@@ -19,6 +19,9 @@ pending_limit: 1
 # 显式保留逐相调度对照开关；MQA 按请求切列后继续使用普通混批。
 isolate_decode: false
 decode_cuda_graph: false
+# PP2+MTP 的 DCP decode 用 SGLang FA3 sparse MLA；在 8×H200 上比 FlashInfer
+# 默认路径 TPOT p90 快约 22%，且单请求 greedy 与 dense/paged 逐 token 相同。
+fa3_dsa_decode: true
 host: 127.0.0.1
 port: 8000
 tokenizer_workers: 2

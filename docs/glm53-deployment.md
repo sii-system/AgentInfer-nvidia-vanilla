@@ -1510,3 +1510,29 @@ CPU/单卡门禁（均实际复跑）：
 下一步优先级：先用 fresh service + 立即压测的 `GLM53_STEP_TRACE` 定量两段 forward
 与 SAMPLE/RETIRE 等待，再决定 PP 流水或 MTP verify 的下一项；不能以本轮 1% 的
 paged 收益替代 SLO 验收。
+
+### 21.3 fresh-service 逐步计时与 FA3 decode A/B（2026-12-01）
+
+给默认关闭的 `GLM53_STEP_TRACE` 增加 `GLM53_STEP_TRACE_INTERVAL`（只影响何时打印，
+默认仍是 400，不改变计时内容）。2 请求、81920 输入、OSL 32、greedy，fresh service：
+
+| 路径 | step 中位 | stage0 forward | stage1 forward+sample | TPOT p90 | 吞吐 |
+|---|---:|---:|---:|---:|---:|
+| 默认 FlashInfer MLA | **234.2 ms** | 117.5 ms | 116.7 ms | 230.15 ms | 1.78 tok/s |
+| `GLM53_DCP_RS_MERGE=1` | 236.8 ms | 117.5 ms | 118.7 ms | 228.31 ms | 1.71 tok/s |
+| `GLM53_FA3_DSA_DECODE=1`（env） | 181.1 ms | 87.8 ms | 92.9 ms | 179.78 ms | 1.89 tok/s |
+| **FA3（目标配置默认开启）** | **177.1 ms** | **86.1 ms** | **91.0 ms** | **169.73 ms** | **1.95 tok/s** |
+
+- **FA3 sparse MLA 是确定正收益**：配置默认开启后的 fresh service 为
+  step 中位 177.1ms、TPOT p90 169.73ms，比默认 234.2/230.15ms 低约
+  **24–26%**；受控单请求 greedy 三次与默认 dense/paged 的 16 个 token
+  **逐位相同**。
+- **DCP reduce-scatter merge 在目标 PP2+MTP 仍是负结果**，不要按旧 TP8 组件探针
+  的 2.94× 宣称收益。
+- 目标配置 `configs/glm53-pp2-dcp4-mtp.yaml` 现在固定 `fa3_dsa_decode: true`；
+  环境变量仍可作为显式实验开关（配置为真时不会被 env=0 静默关闭）。
+- 单段 4×H200 phase profile 中 MLA/DCP merge 仍占最大块（merge_attention 约 25%，
+  sparse MLA 约 10%），MoE 约 10%，索引器约 3.5%。paged indexer 上限有限，下一
+  个结构性候选是 PP2+MTP 的固定形状图/段间流水，而不是继续替换小算子。
+- 该轮修复了 FA3 配置 plumbing 与 `GLM53_STEP_TRACE_INTERVAL`；仍然**没有**完成
+  c8/c16 200 请求、OSL 1024 的正式验收，不能把本轮 22% 的局部提升写成 SLO 达标。

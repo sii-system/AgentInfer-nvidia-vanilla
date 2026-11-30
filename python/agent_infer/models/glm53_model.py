@@ -1165,7 +1165,8 @@ class Glm53Model:
         # 每行 query 独立成 batch：无需 gather，且头数可随 TP 切分。
         import torch as _torch
 
-        if want_lse and os.environ.get("GLM53_FA3_DSA_DECODE") == "1":
+        if want_lse and (self.config.get("fa3_dsa_decode", False)
+                         or os.environ.get("GLM53_FA3_DSA_DECODE") == "1"):
             # 实验后端只覆盖 DCP decode，仍要求已经过了 owner filtering/左紧凑。
             # prefill 使用下面的原路径；不是把 q8 后端冒充为 BF16 FA3。
             return self._sparse_mla_fa3_decode(q_abs, q_pe, latent, slot_indices, slot_lens)
