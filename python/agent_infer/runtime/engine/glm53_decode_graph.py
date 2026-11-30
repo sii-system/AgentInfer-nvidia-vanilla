@@ -154,7 +154,8 @@ def preflight(engine, profile):
 
     # ---- 3) 稀疏 MLA：flashinfer plan 不可捕，decode 必须走固定 shape 后端 ----
     flashmla = os.environ.get("GLM53_FLASHMLA") == "1"
-    fa3_decode = (os.environ.get("GLM53_FA3_DSA_DECODE") == "1"
+    fa3_decode = ((os.environ.get("GLM53_FA3_DSA_DECODE") == "1"
+                   or model_config.get("fa3_dsa_decode", False))
                   and engine.dcp is not None)
     if not flashmla and not fa3_decode:
         blockers.append(

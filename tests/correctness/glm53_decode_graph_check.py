@@ -253,7 +253,9 @@ def check_sync_contract(verbose=True, paths=None):
         assert marker in engine_src, f"Engine 的 graph 接线缺少 {marker}"
     for name in ("forward", "forward_pp"):
         body = ast.get_source_segment(engine_src, functions[name])
-        assert "graph = self.decode_graph_for(plan)" in body
+        expected = ("graph = self.decode_graph_for(plan, mode)"
+                    if name == "forward_pp" else "graph = self.decode_graph_for(plan)")
+        assert expected in body, f"{name} 的选图调用契约不匹配"
         assert "graph.replay()" in body
         assert "if graph is not None:" in body
 

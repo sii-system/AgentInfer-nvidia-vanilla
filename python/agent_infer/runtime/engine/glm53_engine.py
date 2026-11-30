@@ -27,8 +27,13 @@ class Glm53Engine(Engine):
         if self.speculative_width == 2:
             assert config["model_config"].get("mtp_layers", 0) > 0, \
                 "speculative_width=2 要求 checkpoint 提供 MTP 层"
-            assert not config.get("decode_cuda_graph", False), \
-                "单步 MTP 首版只支持 eager target_verify，不能与当前 decode graph 同时开启"
+            if config.get("decode_cuda_graph", False):
+                assert config.get("decode_graph_speculative_width") == 2, \
+                    "MTP graph 必须显式声明 decode_graph_speculative_width=2"
+                assert config.get("pp_size", 1) == 2, \
+                    "MTP decode graph 当前只支持 PP2 两段图"
+                assert config.get("fa3_dsa_decode", False) and config.get("dcp_size", 1) > 1, \
+                    "MTP graph 必须走 FA3+DCP 固定形状 sparse MLA"
             assert os.environ.get("GLM53_FLASHMLA", "0") == "0", (
                 "PP2+TP4+DCP4+MTP 必须显式设置 GLM53_FLASHMLA=0："
                 "FlashMLA verify 当前未达到同拓扑 greedy 对照")
@@ -107,13 +112,23 @@ class Glm53Engine(Engine):
                                 range(1, self.config["max_batch_size"] + 1))
         assert sizes, "启用 graph 时 batch size 列表不能为空"
         with torch.cuda.stream(self.stream):
-            for size in sizes:
-                # 这里必须使用 engine 的提交流，保证预捕 buffers、capture 和 replay
-                # 的写入顺序与后续实际 plan 完全一致。
-                profile = CaptureProfile("single", size=size, quota=quota)
-                graph = Glm53DecodeGraph(self, profile)
-                graph.capture()
-                self.decode_graphs[size] = graph
+            if self.speculative_width == 2:
+                mode = ("pp_head" if self.start_layer == 0
+                        else "pp_tail")
+                for requests in sizes:
+                    profile = CaptureProfile(
+                        mode, size=2 * requests, quota=quota, width=2, boundary=True)
+                    graph = Glm53DecodeGraph(self, profile)
+                    graph.capture()
+                    self.decode_graphs[(mode, int(requests))] = graph
+            else:
+                for size in sizes:
+                    # 这里必须使用 engine 的提交流，保证预捕 buffers、capture 和 replay
+                    # 的写入顺序与后续实际 plan 完全一致。
+                    profile = CaptureProfile("single", size=size, quota=quota)
+                    graph = Glm53DecodeGraph(self, profile)
+                    graph.capture()
+                    self.decode_graphs[size] = graph
         self.stream.synchronize()
         if self.rank == 0:
             fa3_decode = (os.environ.get("GLM53_FA3_DSA_DECODE") == "1"
@@ -123,10 +138,19 @@ class Glm53Engine(Engine):
             print(f"GLM decode graph captured sizes={list(self.decode_graphs)} quota={quota} "
                   f"sparse={sparse}", flush=True)
 
-    def decode_graph_for(self, plan):
-        if self.decode_graphs and all(t < 0 for t in plan.tokens):
-            return self.decode_graphs.get(len(plan.tokens))
-        return None
+    def decode_graph_for(self, plan, mode=None):
+        if not self.decode_graphs or not all(t < 0 for t in plan.tokens):
+            return None
+        if self.speculative_width > 1:
+            if mode is None:
+                return None
+            widths = list(getattr(plan, "speculative_widths", []))
+            requests = len(plan.sample_slots)
+            # width=1 是首 token / 额度尾步，shape 不是 2 行/请求；必须回 eager。
+            if widths != [self.speculative_width] * requests:
+                return None
+            return self.decode_graphs.get((mode, requests))
+        return self.decode_graphs.get(len(plan.tokens))
 
     def build_model(self, model_config, rank, world, group):
         # 单独成方法，便于用合成权重替换真实 checkpoint 做快速验证。
@@ -560,10 +584,18 @@ class Glm53Engine(Engine):
         producer = torch.cuda.current_stream()
         with torch.cuda.stream(self.stream):
             self.stream.wait_stream(producer)
-            graph = self.decode_graph_for(plan) if hidden is None else None
+            mode = "pp_head" if hidden is None else "pp_tail"
+            graph = self.decode_graph_for(plan, mode)
+            if graph is not None and hidden is not None:
+                graph.load_boundary(hidden, carry[0], carry[1], carry[2])
             ctx = self.prepare_context(plan, graph)
             if graph is not None:
-                ctx.logits = graph.replay()
+                graph.replay()
+                if graph.profile.mode == "pp_head":
+                    ctx.hidden, carry = graph.boundary_outputs()
+                else:
+                    ctx.logits = graph.logits
+                    ctx.hidden = graph.hidden_out
                 ctx.done.record()
                 return ctx, carry
             x = (self.model.embed(self.replace_tokens(ctx)) if hidden is None else hidden)

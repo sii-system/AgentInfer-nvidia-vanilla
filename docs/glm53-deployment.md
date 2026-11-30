@@ -1578,3 +1578,27 @@ MTP 层 78 的 draft/verify 与采样仍在图外。
 - 下一步接线顺序：解除引擎门禁（仅 FA3+DCP+FLASHMLA=0）→ 按 `(mode, requests)`
   捕 head/tail 图 → `forward_pp` 静态边界 prepare/replay → PP transport 读取静态
   buffer → 采样/接受/MTP draft 保持图外 → 再做真实 greedy 逐 token 和 c8/c16 验收。
+
+### 21.6 B1 两段图已接进真实 HTTP 服务（隔离配置）
+
+本轮完成第一段服务接线：`Glm53Engine` 在 `decode_graph_speculative_width=2`、
+PP2、FA3+DCP 条件下分别捕获 `pp_head`/`pp_tail` 的 width=2 图；`forward_pp`
+head 从图读静态 hidden/carry，tail 用 `load_boundary` 写 hidden/carry 后
+prepare+replay；采样、接受、MTP draft 仍全部在图外。
+
+临时配置（**不是生产默认**）：`decode_graph_quota=4096`、
+`decode_graph_batch_sizes=[1]`、`decode_graph_speculative_width=2`、FA3。
+fresh service 启动日志显示两段各捕获一张 `('pp_head', 1)` / `('pp_tail', 1)` 图；
+真实 HTTP 单请求、16 token、greedy **200 OK**，输出
+`[279, 6722, 315, 279, 3146, 448, 279, 15445, 7042, 13, 576, 6722, 315, 3146, 448, 279]`
+与既有 dense/paged c1 基线逐位相同。
+
+限制：
+
+- 只覆盖 `requests=1`、短上下文 `quota=4096`；目标 81920 上下文需要
+  `quota≈82944`，尚未测量显存与捕获时间。
+- c8/c16 需要按请求数捕获更多宽度图；当前未捕获，不能声称并发图已可用。
+- 服务级 replay 延迟尚未计时；探针的 15.6/14.2ms 只是单段图本身，不含
+  PP socket、采样、MTP draft 和 HTTP。
+- 宽度 1 的首 token/额度尾步在选图时显式回退 eager，避免把 `qo_indptr=[0,1]`
+  错套进 width=2 图；这是本轮服务第一次运行抓到的实际回归。
