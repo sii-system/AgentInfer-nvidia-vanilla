@@ -1553,3 +1553,28 @@ fresh service，输入 81920（73728 共享前缀 + 8192 随机尾）、OSL 64�
   相比 c1 的 177ms 又放大 1.8 倍；高并发主要放大单步 GPU 工作与 prefill 干扰。
 - 这仍是 **8/16 请求、OSL 64 的筛查**，不是 200 请求、OSL 1024 的正式验收；
   TTFT/TPOT 仍远高于目标，下一步必须是固定形状图/PP 流水，不能靠 batch 大小。
+
+### 21.5 PP2+MTP 固定形状图可行性：两段 replay 均约 5 倍（隔离探针）
+
+在不改生产服务的前提下，给 `CaptureProfile` 增加 `width`（每请求 query 行数）和
+PP 静态边界缓冲，并新增真实 4 卡探针
+`tests/correctness/glm53_pp_mtp_graph_probe.py`。探针使用真实权重、TP4+DCP4、
+FA3 sparse MLA、HPC MoE、短 prompt 128、quota 4096、每请求 2 行 MTP verify；
+MTP 层 78 的 draft/verify 与采样仍在图外。
+
+| 段 | eager 中位 | graph replay 中位 | prepare+replay | 数值对照 |
+|---|---:|---:|---:|---|
+| head `[0,41)` | 80.28 ms | **15.64 ms** | 15.70 ms | hidden/carry 逐位一致 |
+| tail `[41,78)` | 73.22 ms | **14.24 ms** | 14.31 ms | logits/hidden 逐位一致 |
+
+- 两段 forward 合计 **153.5ms → 29.9ms**，图本身约 **5.1×**。
+- 这证明 HPC MoE、FA3+DCP 集合通信在当前后端可被捕获；但探针只覆盖
+  短上下文、`quota=4096`、单请求、`width=2`，**没有**接 PP socket、采样、
+  接受/回滚或 MTP 层，不能当作端到端性能或 SLO 证据。
+- 旧代码无法直接打开 PP 图：`speculative_width=2` 与 `decode_cuda_graph` 硬互斥，
+  `capture_decode_graphs()` 只建 `single`，`forward_pp()` 尾段带 hidden 恒 eager，
+  `pp_bridge._send_forward()` 仍走动态 `hidden.cpu()/carry.cpu()`。本轮只加入了
+  `width`/boundary 的方法与探针，**生产配置未启用图**。
+- 下一步接线顺序：解除引擎门禁（仅 FA3+DCP+FLASHMLA=0）→ 按 `(mode, requests)`
+  捕 head/tail 图 → `forward_pp` 静态边界 prepare/replay → PP transport 读取静态
+  buffer → 采样/接受/MTP draft 保持图外 → 再做真实 greedy 逐 token 和 c8/c16 验收。

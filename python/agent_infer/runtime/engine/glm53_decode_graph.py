@@ -75,8 +75,9 @@ class CaptureProfile:
     """一张图的固定形状契约。"""
 
     mode: str
-    size: int          # 图固定的 batch（= 每步参与 decode 的请求数）
+    size: int          # 图固定的 query 行数（MTP verify 时每请求 2 行）
     quota: int         # 每请求在 pack 缓冲里独占的可见槽位配额（必须 >= 最大页表长度）
+    width: int = 1     # 每请求 query 行数；普通 decode=1，单步 MTP verify=2
     warmup: int = 3    # 捕图前的 eager 预热轮数（NCCL 建连 + deep_gemm/flashinfer JIT）
     boundary: bool = False  # PP 段间接线是否已改成静态缓冲（默认 False → pp 段被 gate 掉）
     # NCCL 有自己的 proxy 线程：global 模式下别的线程的任何 CUDA 调用都会污染捕获，
@@ -90,8 +91,16 @@ class CaptureProfile:
             raise ValueError(f"mode 必须是 {MODES}，实际 {self.mode!r}")
         if self.size < 1:
             raise ValueError(f"size 必须 >= 1，实际 {self.size}")
+        if self.width < 1:
+            raise ValueError(f"width 必须 >= 1，实际 {self.width}")
+        if self.size % self.width:
+            raise ValueError(f"size={self.size} 必须是 width={self.width} 的整数倍")
         if self.quota < 1:
             raise ValueError(f"quota 必须 >= 1，实际 {self.quota}")
+
+    @property
+    def requests(self):
+        return self.size // self.width
 
     @property
     def pack_capacity(self):
@@ -164,6 +173,10 @@ def preflight(engine, profile):
             warnings.append(
                 "未启用 GLM53_FLASHMLA：图中只有纯 decode 的 FA3；eager prefill/混合批次"
                 "会回到 flashinfer plan，只允许用于本 TP8 graph 专项验证")
+    if profile.width > 1 and not fa3_decode:
+        blockers.append(
+            "MTP target_verify 会显式绕开 FlashMLA 并落到 FlashInfer plan；"
+            "width>1 的图必须设 GLM53_FA3_DSA_DECODE=1 且启用 DCP")
 
     # ---- 4) MoE：grouped 每层一次 .item()；loop 同步+动态 shape ----
     force = os.environ.get("GLM53_MOE_FORCE")
@@ -211,8 +224,12 @@ def preflight(engine, profile):
         blockers.append(f"GLM-5.3 只有 1 个缓存组，实际 {len(engine.cache_groups)}")
 
     # ---- 6) size / quota 的上界 ----
-    if profile.size > config["max_requests"]:
-        blockers.append(f"size={profile.size} 超过 max_requests={config['max_requests']}")
+    if profile.requests > config["max_requests"]:
+        blockers.append(f"requests={profile.requests} 超过 max_requests={config['max_requests']}")
+    if profile.width > getattr(engine, "speculative_width", 1):
+        blockers.append(
+            f"profile.width={profile.width} 超过 engine.speculative_width="
+            f"{getattr(engine, 'speculative_width', 1)}：last_draft_tokens 没有对应列")
     page = config.get("page_size", 64)
     if profile.quota % page:
         warnings.append(f"quota={profile.quota} 不是 page_size={page} 的整数倍："
@@ -269,12 +286,18 @@ class Glm53DecodeGraph:
         self.write_rows = torch.zeros(p.size, dtype=torch.int64, device=self.device)
         self.sample_rows = torch.arange(p.size, dtype=torch.int64, device=self.device)
         self.pack_slots = torch.zeros(p.pack_capacity, dtype=torch.int32, device=self.device)
-        # 配额布局：请求 r 独占 [r*quota, r*quota+quota)，因此 ks 是常量，
-        # 每步只需要更新 ke（= ks + position + 1）。这一步把 fill_visible 的
-        # 「按页表重建 + cat」变成「常量 ks + 一次小 H2D」。
+        # 配额布局：query 行 r 独占 [r*quota, r*quota+quota)，因此 ks 是常量。
+        # MTP verify 的 width 行复制同一请求页表到各自配额段，避免两行共享
+        # 同一个 ks 起点后读到对方的 packed 列。
         self.ks = (torch.arange(p.size, dtype=torch.int32, device=self.device)
                    * p.quota).contiguous()
         self.ke = self.ks.clone()
+        if p.width > 1:
+            row = torch.arange(p.size, dtype=torch.int64, device=self.device) % p.width
+            self._draft_row = row > 0
+            self._draft_col = (row - 1).clamp(min=0)
+        else:
+            self._draft_row = self._draft_col = None
         # PP 段间接线缓冲（boundary=True 才使用）
         if p.mode != "single":
             hidden = self.engine.config["model_config"]["hidden_size"]
@@ -289,7 +312,10 @@ class Glm53DecodeGraph:
             self.carry_out_slots = torch.zeros(p.size, topk, dtype=torch.int32,
                                                device=self.device)
             self.carry_out_lens = torch.zeros(p.size, dtype=torch.int32, device=self.device)
-            self._carry_full = self._full_layers_before(engine)
+            self._carry_full = self._full_layers_before(self.engine)
+            kinds = type(self.engine.model).layer_kinds(self.engine.config["model_config"])
+            self.carry_out_ordinal = sum(
+                1 for i in range(self.engine.start_layer, self.engine.end_layer) if kinds[i] == "full")
         # 图内复用的 ctx：图内不新建 Python 对象
         self._ctx = SimpleNamespace(
             plan=SimpleNamespace(sample_rows=list(range(p.size))),
@@ -298,6 +324,7 @@ class Glm53DecodeGraph:
             sample_rows=self.sample_rows,
             dcp_decode=self.engine.dcp is not None,
             paged_quota=(p.quota if getattr(self.engine.model, "index_kv", None) else None),
+            is_target_verify=p.width > 1,
         )
         # 每步 pinned staging（复用固定 pinned 张量；数量少，全部非阻塞 H2D）
         self._staging = {
@@ -334,19 +361,31 @@ class Glm53DecodeGraph:
         for r in range(len(qo) - 1):
             owned = pages[indptr[r]:indptr[r + 1]]
             # 页号 -> 物理槽位（与 glm53_engine.slot_table:93-104 的展开完全一致）
-            tables.append([page_id * page + off for page_id in owned
-                           for off in range(page)])
+            table = [page_id * page + off for page_id in owned for off in range(page)]
+            tables.extend([table] * self.profile.width)
         return tables
 
     def validate_plan(self, plan):
         """纯 host 校验，不做任何张量同步。decode-only + 全采样 + 段内一致。"""
         p = self.profile
-        assert len(plan.slots) == p.size, f"plan 行数 {len(plan.slots)} != 图 size {p.size}"
-        assert list(plan.qo_indptr) == list(range(p.size + 1)), \
-            f"decode 图要求每请求 1 行，qo_indptr={list(plan.qo_indptr)}"
+        assert len(plan.slots) == p.requests, \
+            f"plan 请求数 {len(plan.slots)} != 图 requests {p.requests}"
+        assert list(plan.qo_indptr) == list(range(0, p.size + 1, p.width)), \
+            f"decode 图要求每请求 {p.width} 行，qo_indptr={list(plan.qo_indptr)}"
         assert list(plan.sample_rows) == list(range(p.size)), \
             f"decode 图要求全部行参与采样，sample_rows={list(plan.sample_rows)}"
-        assert len(plan.sample_slots) == p.size, "采样槽位数必须等于 size"
+        assert len(plan.sample_slots) == p.requests, "采样槽位数必须等于请求数"
+        assert len(plan.tokens) == p.size, f"tokens 行数 {len(plan.tokens)} != {p.size}"
+        assert len(plan.sources) == p.size, f"sources 行数 {len(plan.sources)} != {p.size}"
+        assert len(plan.positions) == p.size, f"positions 行数 {len(plan.positions)} != {p.size}"
+        assert len(plan.cache_groups[0].writes) == p.size, "writes 行数必须等于 query 行数"
+        widths = list(getattr(plan, "speculative_widths", []))
+        if p.width > 1:
+            assert widths == [p.width] * p.requests, \
+                f"target verify 宽度 {widths} != {[p.width] * p.requests}"
+        else:
+            assert not widths or all(width == 1 for width in widths), \
+                f"width=1 图不能接收投机宽度 {widths}"
 
     def prepare(self, plan, force_rebuild=False):
         """图外每步一次：pinned → 静态 device，H2D 非阻塞，事件保护旧 staging。
@@ -374,7 +413,8 @@ class Glm53DecodeGraph:
             previous = [None] * p.size
         current = []
         for r in range(p.size):
-            owned = pages[indptr[r]:indptr[r + 1]]
+            request = r // p.width
+            owned = pages[indptr[request]:indptr[request + 1]]
             visible = positions[r] + 1
             slots_total = len(owned) * page
             assert visible <= slots_total <= p.quota, (
@@ -415,8 +455,11 @@ class Glm53DecodeGraph:
     def _body(self):
         engine, model = self.engine, self.engine.model
         ctx = self._ctx
-        tokens = torch.where(self.tokens < 0,
-                             engine.last_sampled_tokens[self.sources], self.tokens)
+        sampled = engine.last_sampled_tokens[self.sources]
+        if self.profile.width > 1:
+            draft = engine.last_draft_tokens[self.sources, self._draft_col]
+            sampled = torch.where(self._draft_row, draft, sampled)
+        tokens = torch.where(self.tokens < 0, sampled, self.tokens)
         if self.profile.mode == "single":
             return model.forward(tokens, ctx, engine.latent, engine.index_k,
                                  engine.index_scale)
@@ -432,8 +475,25 @@ class Glm53DecodeGraph:
             self.carry_out_slots.copy_(carry[0])
             self.carry_out_lens.copy_(carry[1])
             return None
+        self.hidden_out.copy_(x)
         rows = ctx.sample_rows
         return model.lm_head_logits(model.norm(x[rows], model.final_norm))
+
+    def load_boundary(self, hidden, slots, lens, ordinal):
+        """PP 尾段在图外把 transport 收到的 hidden/carry 写进静态缓冲。"""
+        if self.profile.mode != "pp_tail":
+            raise RuntimeError(f"mode={self.profile.mode} 没有 tail 输入边界")
+        if int(ordinal) != self._carry_full:
+            raise ValueError(f"carry ordinal={ordinal} != 图内 {self._carry_full}")
+        self.hidden_in.copy_(hidden)
+        self.carry_in_slots.copy_(slots)
+        self.carry_in_lens.copy_(lens)
+
+    def boundary_outputs(self):
+        if self.profile.mode != "pp_head":
+            raise RuntimeError(f"mode={self.profile.mode} 没有 head 输出边界")
+        return self.hidden_out, (self.carry_out_slots, self.carry_out_lens,
+                                 self.carry_out_ordinal)
 
     def capture(self):
         """预热 warmup 轮（NCCL 建连 / JIT）后捕图。必须在 engine.stream 上捕、在原流上放。"""
@@ -487,6 +547,8 @@ class Glm53DecodeGraph:
         return {
             "mode": p.mode,
             "size": p.size,
+            "width": p.width,
+            "requests": p.requests,
             "quota": p.quota,
             "pack_capacity": p.pack_capacity,
             "pack_bytes_per_layer": p.pack_bytes(head_dim),
@@ -499,7 +561,8 @@ class Glm53DecodeGraph:
     def describe(self):
         c = self.static_contract()
         lines = [
-            f"[decode-graph] mode={c['mode']} size={c['size']} quota={c['quota']} "
+            f"[decode-graph] mode={c['mode']} rows={c['size']} width={c['width']} "
+            f"requests={c['requests']} quota={c['quota']} "
             f"pack={c['pack_capacity']} 槽位 / {c['pack_bytes_per_layer'] / 2 ** 20:.1f} MiB 每层 gather",
             f"  pack 容量 = size*quota；每层索引器要对 {c['indexer_topk_scan_columns']} 列打分"
             f"（快 top-k 的扫描宽度），因此必须按 seq 分桶捕多张图",
