@@ -26,7 +26,8 @@ host: 127.0.0.1
 port: 8000
 tokenizer_workers: 2
 max_requests: 16
-max_batch_size: 8
+# c8/c16 筛查中 16 比 8 的 TPOT/吞吐均更好；目标拓扑按 16 批处理。
+max_batch_size: 16
 max_batch_tokens: 8192
 page_size: 64
 cache_pool: token_major

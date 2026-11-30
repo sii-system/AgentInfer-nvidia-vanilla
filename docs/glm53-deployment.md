@@ -1536,3 +1536,20 @@ paged 收益替代 SLO 验收。
   个结构性候选是 PP2+MTP 的固定形状图/段间流水，而不是继续替换小算子。
 - 该轮修复了 FA3 配置 plumbing 与 `GLM53_STEP_TRACE_INTERVAL`；仍然**没有**完成
   c8/c16 200 请求、OSL 1024 的正式验收，不能把本轮 22% 的局部提升写成 SLO 达标。
+
+### 21.4 FA3 并发筛查与 max_batch_size A/B（2026-12-01）
+
+fresh service，输入 81920（73728 共享前缀 + 8192 随机尾）、OSL 64、greedy：
+
+| 配置 | 并发 | 成功 | TTFT p90 | TPOT p90 | 输出吞吐 |
+|---|---:|---:|---:|---:|---:|
+| FA3, batch 8 | c8 | 8/8 | 28729 ms | 361.39 ms | 10.50 tok/s |
+| FA3, batch 8 | c16 | 16/16 | 34889 ms | 532.21 ms | 15.74 tok/s |
+| **FA3, batch 16** | c8 | 8/8 | **28471 ms** | **353.31 ms** | **11.38 tok/s** |
+| **FA3, batch 16** | c16 | 16/16 | **35205 ms** | **518.63 ms** | **17.80 tok/s** |
+
+- batch 16 对 c8/c16 都是一致小正收益；目标配置已改为 `max_batch_size: 16`。
+- 并发 step trace 中位 **319ms**（stage0 forward 158ms、stage1 forward+sample 155ms），
+  相比 c1 的 177ms 又放大 1.8 倍；高并发主要放大单步 GPU 工作与 prefill 干扰。
+- 这仍是 **8/16 请求、OSL 64 的筛查**，不是 200 请求、OSL 1024 的正式验收；
+  TTFT/TPOT 仍远高于目标，下一步必须是固定形状图/PP 流水，不能靠 batch 大小。
