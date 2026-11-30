@@ -30,7 +30,8 @@ class GmemPool(ABC):
         scheduler = ContinuousBatchScheduler([group.cpu_policy() for group in self.groups],
             list(self.capacities), self.shared, config["max_requests"], config["max_batch_size"],
             config["max_batch_tokens"], config["model_config"]["max_position_embeddings"],
-            config["model_config"]["eos_token_id"], config.get("isolate_decode", False))
+            config["model_config"]["eos_token_id"], config.get("isolate_decode", False),
+            config.get("speculative_width", 1))
         return scheduler
 
 

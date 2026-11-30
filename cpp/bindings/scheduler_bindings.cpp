@@ -32,7 +32,9 @@ NB_MODULE(_scheduler, m) {
     .def_ro("sample_slots", &infer::BatchPlan::sample_slots)
     .def_ro("temperature", &infer::BatchPlan::temperature)
     .def_ro("top_p", &infer::BatchPlan::top_p)
-    .def_ro("top_k", &infer::BatchPlan::top_k);
+    .def_ro("top_k", &infer::BatchPlan::top_k)
+    .def_ro("speculative_widths", &infer::BatchPlan::speculative_widths)
+    .def_ro("sample_max_reached", &infer::BatchPlan::sample_max_reached);
   nb::class_<infer::BatchScheduler>(m, "BatchScheduler")
     .def("accept", [](infer::BatchScheduler& s, nb::bytes b) { s.accept(std::string(b.c_str(), b.size())); })
     .def("next", &infer::BatchScheduler::next)
@@ -44,7 +46,14 @@ NB_MODULE(_scheduler, m) {
     .def(nb::init<int,int,int,int,int,int,int>())
     .def(nb::init<std::vector<std::shared_ptr<infer::CacheGroup>>,std::vector<int>,bool,int,int,int,int,int>())
     .def(nb::init<std::vector<std::shared_ptr<infer::CacheGroup>>,std::vector<int>,bool,int,int,int,int,std::vector<int>>())
-    .def(nb::init<std::vector<std::shared_ptr<infer::CacheGroup>>,std::vector<int>,bool,int,int,int,int,std::vector<int>,bool>())
+    .def(nb::init<std::vector<std::shared_ptr<infer::CacheGroup>>,std::vector<int>,bool,int,int,int,int,std::vector<int>,bool>(),
+         nb::arg("groups"), nb::arg("capacities"), nb::arg("shared"), nb::arg("max_requests"),
+         nb::arg("max_batch"), nb::arg("token_budget"), nb::arg("max_sequence"),
+         nb::arg("eos_tokens"), nb::arg("isolate_decode"))
+    .def(nb::init<std::vector<std::shared_ptr<infer::CacheGroup>>,std::vector<int>,bool,int,int,int,int,std::vector<int>,bool,int>(),
+         nb::arg("groups"), nb::arg("capacities"), nb::arg("shared"), nb::arg("max_requests"),
+         nb::arg("max_batch"), nb::arg("token_budget"), nb::arg("max_sequence"),
+         nb::arg("eos_tokens"), nb::arg("isolate_decode"), nb::arg("speculative_width") = 1)
     .def("slot_of", &infer::ContinuousBatchScheduler::slot_of);
   m.attr("Scheduler") = m.attr("ContinuousBatchScheduler");
 }

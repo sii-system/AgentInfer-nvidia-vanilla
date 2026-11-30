@@ -1,4 +1,5 @@
 import io
+import os
 import socket
 import time
 from collections import deque
@@ -62,6 +63,8 @@ def _plan_record(plan):
         "sample_rows": list(plan.sample_rows), "sample_slots": list(plan.sample_slots),
         "temperature": list(plan.temperature), "top_p": list(plan.top_p),
         "top_k": list(plan.top_k),
+        "speculative_widths": list(plan.speculative_widths),
+        "sample_max_reached": list(plan.sample_max_reached),
         "writes": list(group.writes), "indices": list(group.indices),
         "indptr": list(group.indptr),
     }
@@ -79,7 +82,8 @@ def _plan_from_record(record):
         positions=record["positions"], qo_indptr=record["qo_indptr"],
         sample_rows=record["sample_rows"], sample_slots=record["sample_slots"],
         temperature=record["temperature"], top_p=record["top_p"],
-        top_k=record["top_k"], cache_groups=[group])
+        top_k=record["top_k"], speculative_widths=record["speculative_widths"],
+        sample_max_reached=record["sample_max_reached"], cache_groups=[group])
 
 
 class PPStage1Worker:
@@ -127,7 +131,8 @@ class PPStage1Worker:
                     self.engine.sample(ctx)
                     tokens = self.engine.wait_result(ctx)
                     if self.rank == 0:
-                        _send(self.link, {"tokens": tokens})
+                        _send(self.link, {"tokens": tokens,
+                                         "next_drafts": self.engine.draft_tokens_for_pp(ctx)})
                 elif command["kind"] == "retire":
                     ctx = self.contexts.pop(batch)
                     self.engine.wait_result(ctx, read=False)
@@ -205,11 +210,31 @@ class PPStage0Worker(VanillaDPTPRankWorker):
                 _send(self.link, {"kind": "sample", "batch": batch})
                 reply = _recv(self.link)
                 sampled = reply["tokens"]
+            # 草稿提交与主 token 广播一样，必须发生在所有首段 rank；
+            # 只有读取 socket 的 steps 属于 rank0，这条分支不能包住草稿同步。
+            if self.current.plan.speculative_widths:
+                count = len(self.current.plan.sample_slots)
+                drafts = (torch.tensor(reply["next_drafts"], device="cuda", dtype=torch.int64)
+                          if self.context.rank == 0 else
+                          torch.zeros((count, self.engine.speculative_width - 1),
+                                      device="cuda", dtype=torch.int64))
+                self.engine.commit_drafts(self.current, drafts)
+            if os.environ.get("GLM53_TRACE"):
+                print(f"PPSPEC batch={batch} widths={list(self.current.plan.speculative_widths)} "
+                      f"rows={list(self.current.plan.sample_rows)} "
+                      f"ntokens={len(self.current.plan.tokens)} sampled={sampled}", flush=True)
+            if self.context.rank == 0:
                 self.sampled[batch] = sampled
             # sample 的广播必须由所有头段 rank 一起调用；非0号rank用长度占位，
             # 值由 rank0 的 commit_sampled 广播覆盖。
             count = len(self.current.plan.sample_slots)
-            tensor = (torch.tensor(sampled, device="cuda", dtype=torch.int64)
+            # 只有头段 rank0 拿到尾段真实结果；其它 rank 的 sampled=[] 是
+            # 等待 commit_sampled 广播的占位，不能拿它做 MTP 接受/回滚判断。
+            next_tokens = (
+                self.engine.next_tokens_from_spec(self.current.plan, sampled)
+                if self.current.plan.speculative_widths and self.context.rank == 0
+                else [0] * count if self.current.plan.speculative_widths else sampled)
+            tensor = (torch.tensor(next_tokens, device="cuda", dtype=torch.int64)
                       if self.context.rank == 0 else torch.zeros(count, device="cuda", dtype=torch.int64))
             self.engine.commit_sampled(self.current, tensor)
             self.pending.append(batch)

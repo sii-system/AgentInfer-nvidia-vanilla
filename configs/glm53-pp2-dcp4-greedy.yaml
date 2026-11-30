@@ -1,0 +1,37 @@
+# GLM-5.3 PP2×TP4×DCP4 的无 MTP 对照配置。
+# 与 MTP 分支共用模型、拓扑和缓存，speculative_width=1 保持单 token 退休。
+# 用来生成当前实现、当前后端的基线，不能改用历史跨后端 token 列表。
+# 默认 pp_joint=false：两段是两个独立4卡实例，段间 hidden 经 socket 边界传输。
+# pp_joint=true 保留为同8-rank作业的 NCCL 实验路径：段内 TP4 NCCL，
+# 段间 hidden 经全局 NCCL；所有 rank 必须按相同顺序创建两个 TP 子组。
+model: configs/glm53.yaml
+tokenizer: /mnt/shared-storage-user/hongwei-dev/bm_port/glm5.2-fp8-tokenizer/tokenizer.json
+dp_size: 1
+pp_size: 2
+pp_joint: false
+tp_size: 4
+dcp_size: 4
+split_layer: 41
+pp_port: 30410
+distributed_port: 30400
+speculative_width: 1
+pending_limit: 1
+# 显式保留逐相调度对照开关；MQA 按请求切列后继续使用普通混批。
+isolate_decode: false
+decode_cuda_graph: false
+host: 127.0.0.1
+port: 8000
+tokenizer_workers: 2
+max_requests: 16
+max_batch_size: 8
+max_batch_tokens: 8192
+page_size: 64
+cache_pool: token_major
+cache_group_blocks:
+  # 目标负载是72K共享前缀+8K随机尾、c8/c16；4096块给两段各留出并发余量。
+  glm53: 4096
+num_pages: 4096
+attention_workspace_mib: 128
+startup_timeout_s: 1800
+ipc_dir: tmp/ipc
+archive_dir: tmp/archive

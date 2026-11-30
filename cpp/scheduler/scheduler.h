@@ -15,6 +15,11 @@ struct BatchPlan {
   std::vector<GroupCachePlan> cache_groups;
   // sample_rows 选取需要 LM head 的输入行，sample_slots 映射回请求槽。
   std::vector<int> sample_rows, sample_slots, top_k;
+  // MTP top-k=1 的逐请求验证宽度；普通计划保持为空。
+  std::vector<int> speculative_widths;
+  // 计划预留量已达到 API max_tokens 时，全部接受就不用再生成草稿；
+  // 局部接受仍然可以继续，由引擎按 accepted<width 判断。
+  std::vector<int> sample_max_reached;
   std::vector<float> temperature, top_p;
 };
 struct RequestSlot {
@@ -50,7 +55,7 @@ class ContinuousBatchScheduler : public BatchScheduler {
   ContinuousBatchScheduler(std::vector<std::shared_ptr<CacheGroup>> groups, std::vector<int> capacities,
                            bool shared, int max_requests, int max_batch, int token_budget,
                            int max_sequence, std::vector<int> eos_tokens,
-                            bool isolate_decode = false);
+                            bool isolate_decode = false, int speculative_width = 1);
   ContinuousBatchScheduler(const ContinuousBatchScheduler&) = delete;
   ContinuousBatchScheduler& operator=(const ContinuousBatchScheduler&) = delete;
   void accept(const std::string& bytes) override;
@@ -72,6 +77,7 @@ class ContinuousBatchScheduler : public BatchScheduler {
   std::unordered_set<std::string> canceled_;
   std::vector<std::string> output_;
   bool isolate_decode_ = false;
+  int speculative_width_ = 1;
   bool reserve(RuntimeRequest& request, int end);
   bool preempt(int exclude);
   void emit(RuntimeRequest& request, const std::vector<int>& tokens, const std::string& reason);

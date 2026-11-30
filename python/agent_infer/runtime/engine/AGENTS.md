@@ -14,4 +14,6 @@
 
 [glm53_engine.py](glm53_engine.py) 提供 Glm53Engine：绑定 latent 与 index-K 的按槽位二维视图，把稀疏索引从历史位置回映到物理槽位，并在模型前向之外负责采样提交与逐轮事件；TP8 单段提供受控 decode CUDA graph，需显式 quota 且 pending_limit=1；PP 段和轨迹重放不支持。
 
+PP2+TP4+DCP4 还提供受控的单步 MTP/top-k=1：`speculative_width=2` 时每轮验证相邻两行，按实际接受数退休并回滚拒绝行。草稿输入与主 token 分开保存，PP 尾段把下一轮草稿回传给头段所有 rank。当前只支持显式 `GLM53_FLASHMLA=0` 的 eager 路径；原有 TP8 decode graph 不能直接用于 MTP。
+
 组件接入见 [扩展指南](../../../../docs/extending.md)，CPU 与 GPU 的边界见 [运行时说明](../../../../docs/runtime.md)。

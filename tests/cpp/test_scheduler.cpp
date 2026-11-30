@@ -153,8 +153,62 @@ static void isolate_decode_phase() {
   assert(s.active() == 0);
 }
 
+static void speculative_accept_and_reject() {
+  auto group = std::make_shared<FullCacheGroup>(0, 64);
+  ContinuousBatchScheduler s({group}, {64}, true, 4, 4, 16, 256,
+                              std::vector<int>{99}, false, 2);
+  s.accept(pack(request("spec", {1, 2, 3}, 10)));
+  auto p = s.next();
+  assert(p.speculative_widths == std::vector<int>({1}));
+  s.finish(p, {7});
+
+  p = s.next();
+  assert(p.tokens == std::vector<int>({-1, -1}));
+  assert(p.positions == std::vector<int>({3, 4}));
+  assert(p.sample_slots == std::vector<int>({0}));
+  assert(p.sample_rows == std::vector<int>({0, 1}));
+  assert(p.speculative_widths == std::vector<int>({2}));
+  s.finish(p, {8, -1});  // 草稿拒绝：只退休 target 的修正 token。
+  p = s.next();
+  assert(p.positions == std::vector<int>({4, 5}));
+  s.finish(p, {9, 10});  // 草稿命中：同轮退休两个 token。
+  p = s.next();
+  assert(p.positions == std::vector<int>({6, 7}));
+  s.finish(p, {11, 12});
+  p = s.next();
+  assert(p.positions == std::vector<int>({8, 9}));
+  s.finish(p, {13, 14});
+  p = s.next();
+  assert(p.positions == std::vector<int>({10, 11}));
+  s.finish(p, {15, -1});
+  p = s.next();
+  assert(p.positions == std::vector<int>({11}));
+  assert(p.speculative_widths == std::vector<int>({1}));
+  s.finish(p, {16});
+  assert(s.active() == 0);
+  auto final = unpack<Output>(s.drain().back());
+  assert(final.runtime.output_ids == std::vector<int>({7, 8, 9, 10, 11, 12, 13, 14, 15, 16}));
+  assert(final.finish_reason == "length");
+}
+
+static void speculative_truncates_after_eos() {
+  auto group = std::make_shared<FullCacheGroup>(0, 64);
+  ContinuousBatchScheduler s({group}, {64}, true, 1, 1, 16, 256,
+                              std::vector<int>{99}, false, 2);
+  s.accept(pack(request("eos", {1, 2}, 64)));
+  auto p = s.next();
+  s.finish(p, {7});
+  p = s.next();
+  s.finish(p, {99, 8});
+  assert(s.active() == 0);
+  auto final = unpack<Output>(s.drain().back());
+  assert(final.runtime.output_ids == std::vector<int>({7, 99}));
+}
+
 int main() {
   chunk_and_prefix();
+  speculative_accept_and_reject();
+  speculative_truncates_after_eos();
   cancel_inflight();
   priority_and_capacity();
   concurrent_shared_prefix();

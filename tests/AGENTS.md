@@ -23,3 +23,9 @@ build/native/cpp/test_radix_stress 4096 100 256 128 4 16
 - correctness/glm53_check.py：GLM-5.3 的真实权重校验。覆盖 FP8 块 scale 方向、kv_b_proj 的按头反量化拆分、缓存组布局、块量化线性层、MLA 吸收式注意力、DSA indexer 打分与 top-k 不变式、noaux_tc 路由与专家 FFN、完整前向编排与层间 carry；需要 GPU 与真实 checkpoint。
 
 参数依次为页数、请求数、上下文长度、共享前缀长度、在途请求数、每页 token 数。
+
+- correctness/glm53_mtp_service_unit.py：不需要 checkpoint，核对单步 MTP draft 的坐标、可见窗口、prompt 预热和 PP next-token 重建。
+- correctness/glm53_pp_mtp_worker_unit.py：PP 首段 rank0 与非 0 rank 的草稿提交协议，防止 socket 读取分支误包住所有 rank 的同步步骤。
+- correctness/glm53_mtp_http_check.py：真实 HTTP 服务的并发、温度采样和终止检查，需先启动目标服务。
+
+MTP 的启动配置、后端边界与未完成的数值/性能验收见 docs/glm53-deployment.md §20。

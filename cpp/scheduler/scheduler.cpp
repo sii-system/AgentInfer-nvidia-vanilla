@@ -14,12 +14,13 @@ ContinuousBatchScheduler::ContinuousBatchScheduler(std::vector<std::shared_ptr<C
           max_batch, token_budget, max_sequence, std::vector<int>{eos_token}) {}
 ContinuousBatchScheduler::ContinuousBatchScheduler(std::vector<std::shared_ptr<CacheGroup>> groups,
                      std::vector<int> capacities, bool shared, int max_requests, int max_batch,
-                     int token_budget, int max_sequence, std::vector<int> eos_tokens, bool isolate_decode)
+                     int token_budget, int max_sequence, std::vector<int> eos_tokens, bool isolate_decode,
+                     int speculative_width)
     : max_batch_(max_batch), token_budget_(token_budget), max_sequence_(max_sequence), eos_tokens_(std::move(eos_tokens)),
-      isolate_decode_(isolate_decode),
+      isolate_decode_(isolate_decode), speculative_width_(speculative_width),
        cache_(std::move(groups), std::move(capacities), shared), requests_(max_requests) {
-  if (max_requests <= 0 || max_batch <= 0 || token_budget <= 0)
-    throw std::invalid_argument("调度容量必须为正数");
+  if (max_requests <= 0 || max_batch <= 0 || token_budget <= 0 || speculative_width_ <= 0)
+    throw std::invalid_argument("调度容量与投机验证宽度必须为正数");
   for (int i = max_requests - 1; i >= 0; --i) free_slots_.push_back(i);
 }
 void ContinuousBatchScheduler::trace(RuntimeRequest& r, const std::string& event) {
@@ -161,23 +162,31 @@ BatchPlan ContinuousBatchScheduler::next() {
       if (long_prefill) active_prefill = index;
     }
     if (decode && decodes >= max_batch_) continue;
-    int n = decode ? 1 : std::min(budget, int(r.input_ids.size()) - s.cursor);
+    int n = decode ? std::min({speculative_width_, budget,
+                               r.base.request.api.max_tokens - s.issued})
+                   : std::min(budget, int(r.input_ids.size()) - s.cursor);
     if (n > budget) continue;
     int end = s.cursor + n;
-    if (end > max_sequence_ || (decode && !cache_.fits(s.cursor, end))) {
+    int reserved_end = end + (speculative_width_ > 1 && end >= int(r.input_ids.size()) ? 1 : 0);
+    if (reserved_end > max_sequence_ ||
+        (decode && !cache_.fits(s.cursor, reserved_end))) {
       terminate(index, "capacity"); continue;
     }
-    if (!decode && !cache_.fits(s.cursor, end)) {
+    if (!decode && !cache_.fits(s.cursor, reserved_end)) {
       int low = 0, high = n;
       while (low < high) {
         int middle = (low + high + 1) / 2;
-        if (cache_.fits(s.cursor, s.cursor + middle)) low = middle;
+        if (cache_.fits(s.cursor, s.cursor + middle + 1)) low = middle;
         else high = middle - 1;
       }
       if (!low) { terminate(index, "capacity"); continue; }
       n = low; end = s.cursor + n;
     }
-    if (!reserve(r, end)) continue;
+    // MTP 的草稿状态在新采样 token 位置 p+1，而主模型验证只覆盖到 p。
+    // 物理缓存要给这一非输出 slack slot 留槽，但下面的 append_plan 不把
+    // 它计入逻辑长度或可见历史；真正的 accepted 数仍在 finish 时回滚。
+    if (!reserve(r, end + (speculative_width_ > 1 && end >= int(r.input_ids.size()) ? 1 : 0)))
+      continue;
     if (decode) ++decodes;
     p.slots.push_back(index);
     for (int pos = s.cursor; pos < end; ++pos) {
@@ -187,17 +196,26 @@ BatchPlan ContinuousBatchScheduler::next() {
     }
     p.qo_indptr.push_back(p.tokens.size());
     cache_.append_plan(s.cache_groups, s.cursor, end, p.cache_groups);
+    if (speculative_width_ > 1 && end >= int(r.input_ids.size())) {
+      if (decode)
+        for (int row = int(p.tokens.size()) - n; row < int(p.tokens.size()); ++row)
+          p.sample_rows.push_back(row);
+      p.speculative_widths.push_back(decode ? n : 1);
+      p.sample_max_reached.push_back(
+          s.issued + (decode ? n : 1) >= r.base.request.api.max_tokens);
+    }
     if (end >= int(r.input_ids.size())) {
       // prompt 的 KV 已完成即可供同一批后续 prefill 复用，不必等整个 decode 完成。
       if (!s.prefill_inserted) {
         cache_.insert(r.input_ids, s.cache_groups, r.input_ids.size());
         s.prefill_inserted = true;
       }
-      p.sample_rows.push_back(p.tokens.size() - 1);
+      if (!decode || speculative_width_ == 1)
+        p.sample_rows.push_back(p.tokens.size() - 1);
       p.sample_slots.push_back(index);
       p.temperature.push_back(r.base.request.api.temperature);
       p.top_p.push_back(r.base.request.api.top_p); p.top_k.push_back(r.base.request.api.top_k);
-      ++s.issued; r.base.state = "extend";
+      s.issued += decode ? n : 1; r.base.state = "extend";
       std::erase(prefill_, index);
       if (std::find(extend_.begin(), extend_.end(), index) == extend_.end()) extend_.push_back(index);
     }
@@ -206,10 +224,28 @@ BatchPlan ContinuousBatchScheduler::next() {
   return p;
 }
 void ContinuousBatchScheduler::finish(const BatchPlan& plan, const std::vector<int>& sampled) {
-  // 调用方已等待本批次 GPU 完成；先归还在途计数，再应用结果和检查终止条件。
-  if (sampled.size() != plan.sample_slots.size()) throw std::invalid_argument("采样结果数量不匹配");
-  if (std::any_of(sampled.begin(), sampled.end(), [](int token) { return token < 0; }))
-    throw std::invalid_argument("采样 token 必须非负");
+  // 普通计划一请求一采样；投机计划每请求有 width 个位置，尾部用 -1 填充。
+  // 宽度是 C++ 计划的 CPU 契约，Python 不通过铺平数组推断有效长度。
+  if (plan.speculative_widths.empty()) {
+    if (sampled.size() != plan.sample_slots.size()) throw std::invalid_argument("采样结果数量不匹配");
+    if (std::any_of(sampled.begin(), sampled.end(), [](int token) { return token < 0; }))
+      throw std::invalid_argument("采样 token 必须非负");
+  } else if (plan.speculative_widths.size() != plan.sample_slots.size()) {
+    throw std::invalid_argument("投机宽度数必须与采样请求数一致");
+  } else {
+    size_t offset = 0;
+    for (int width : plan.speculative_widths) {
+      if (width <= 0 || width > speculative_width_ || offset + width > sampled.size())
+        throw std::invalid_argument("投机采样宽度非法");
+      if (sampled[offset] < 0) throw std::invalid_argument("投机首 token 不能空缺");
+      for (int i = 1; i < width; ++i) {
+        if (sampled[offset + i - 1] < 0 && sampled[offset + i] >= 0)
+          throw std::invalid_argument("投机采样不能跳过中间位置");
+      }
+      offset += width;
+    }
+    if (offset != sampled.size()) throw std::invalid_argument("投机采样结果数量不匹配");
+  }
   for (int index : plan.slots) {
     auto& r = *requests_.at(index);
     if (r.slot.inflight <= 0) throw std::logic_error("BatchPlan 重复退休");
@@ -219,12 +255,31 @@ void ContinuousBatchScheduler::finish(const BatchPlan& plan, const std::vector<i
     auto& r = *requests_.at(index);
     --r.slot.inflight; trace(r, "batch_end:" + std::to_string(plan.id));
   }
+  size_t offset = 0;
   for (size_t i = 0; i < plan.sample_slots.size(); ++i) {
     int index = plan.sample_slots[i]; auto& r = *requests_[index];
+    int width = plan.speculative_widths.empty() ? 1 : plan.speculative_widths[i];
+    std::vector<int> accepted;
+    for (int j = 0; j < width; ++j) {
+      int token = sampled[offset + j];
+      if (token < 0) break;
+      accepted.push_back(token);
+      if (std::find(eos_tokens_.begin(), eos_tokens_.end(), token) != eos_tokens_.end() &&
+          !r.base.request.api.ignore_eos)
+        break;
+      if (r.base.output_ids.size() + accepted.size() >= size_t(r.base.request.api.max_tokens))
+        break;
+    }
+    offset += width;
+    // 修正 token 已给出时，剩余草稿不能留在逻辑序列里；末 token 到 EOS
+    // 时也按真实输出数回退。空白 row 的物理缓存可暂时保留，但该位置下次必被重写。
+    r.slot.cursor -= width - int(accepted.size());
+    r.slot.issued -= width - int(accepted.size());
     if (r.slot.terminal) continue;
-    int token = sampled[i]; r.base.output_ids.push_back(token);
+    r.base.output_ids.insert(r.base.output_ids.end(), accepted.begin(), accepted.end());
     if (!r.base.first_token_at) r.base.first_token_at = now();
-    emit(r, {token}, "");
+    if (!accepted.empty()) emit(r, accepted, "");
+    int token = accepted.back();
     if (std::find(eos_tokens_.begin(), eos_tokens_.end(), token) != eos_tokens_.end() &&
         !r.base.request.api.ignore_eos) terminate(index, "stop");
     else if (r.base.output_ids.size() >= size_t(r.base.request.api.max_tokens)) terminate(index, "length");

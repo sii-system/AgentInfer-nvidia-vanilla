@@ -612,7 +612,8 @@ class Glm53Model:
             attn = self.check_finite(
                 f"layer{i}.attn",
                 self.mla(layer, h, q_lora, positions, latent[i], ctx.write_rows, slots, lens,
-                         dcp_decode=getattr(ctx, "dcp_decode", False)))
+                         dcp_decode=getattr(ctx, "dcp_decode", False),
+                         target_verify=getattr(ctx, "is_target_verify", False)))
             h2 = self.norm(x + attn, layer.post_norm)
             x = x + attn
             x = self.check_finite(
@@ -677,9 +678,11 @@ class Glm53Model:
         joined = torch.cat([self.norm(e, self.mtp_layer.enorm),
                             self.norm(hidden_all[:rows - 1], self.mtp_layer.hnorm)], dim=-1)
         h = torch.mm(joined, self.mtp_layer.eh_proj.t(), out_dtype=torch.bfloat16)
+        # RoPE 用请求内逻辑位置；KV 必须用调用方根据真实页表给出的物理槽位。
+        # 这两者在非零/不连续页表上不能混用。
         positions = ctx.positions[1:]
         prime_ctx = SimpleNamespace(
-            positions=positions, write_rows=positions.clone(),
+            positions=positions, write_rows=ctx.write_rows[1:],
             pack_slots=ctx.pack_slots, ks=ctx.ks[1:], ke=ctx.ke[1:],
             sample_rows=torch.empty(0, dtype=torch.int64, device=positions.device),
             plan=SimpleNamespace(sample_rows=[]))
@@ -853,7 +856,11 @@ class Glm53Model:
         projection = self.index_projection(layer, x_norm, q_lora, positions)
         request_indptr = getattr(ctx, "request_indptr", None)
         pack_starts = getattr(ctx, "pack_starts", None)
-        has_prefill = (request_indptr is not None
+        # target verify 每请求可有 2 行，但它仍是 accepted/decode 序列上的
+        # SGLang DCP target_verify，不是 prompt extend。不能按行数把它分流到
+        # request-scoped MQA；必须沿独立 MTP 验证覆盖的 packed 路径。
+        has_prefill = (not getattr(ctx, "is_target_verify", False)
+                       and request_indptr is not None
                        and any(b - a > 1 for a, b in zip(request_indptr, request_indptr[1:])))
         if not has_prefill:
             return self.index_topk(layer, x_norm, q_lora, positions, packed_k, packed_scale,
@@ -927,6 +934,11 @@ class Glm53Model:
     def _mqa_logits(self, q_fp8, k_fp8, k_scale, weights, ks, ke):
         from agent_infer.kernels.fp8_blockwise import _deep_gemm
 
+        q_shape, ks_shape, ke_shape = tuple(q_fp8.shape), tuple(ks.shape), tuple(ke.shape)
+        if q_shape[0] != ks_shape[0] or ks_shape != ke_shape:
+            raise ValueError(f"MQA 元数据不匹配: q={q_shape} ks={ks_shape} ke={ke_shape}")
+        if ks.dtype != torch.int32 or ke.dtype != torch.int32:
+            raise TypeError(f"MQA 要求 int32 可见窗口，实际 ks={ks.dtype} ke={ke.dtype}")
         deep_gemm, _ = _deep_gemm()
         return deep_gemm.fp8_mqa_logits(q_fp8, (k_fp8, k_scale), weights, ks, ke,
                                         clean_logits=False)
@@ -968,7 +980,8 @@ class Glm53Model:
         return self.norm(fp8_blockwise.linear(x_norm, *layer.q_a), layer.q_a_norm)
 
     def mla(self, layer, x_norm, q_lora, positions, latent, write_rows, slot_indices,
-            slot_lens, slot_range=None, return_pre_proj=False, dcp_decode=False):
+            slot_lens, slot_range=None, return_pre_proj=False, dcp_decode=False,
+            target_verify=False):
         # 先把本步 KV 写进 latent 再 attend：DSA 的可见历史包含当前 token。
         # latent 的末 576 维布局是 [kv_lora 512 | rope 后的 k_pe 64]。
         from agent_infer.kernels import fp8_blockwise
@@ -1002,7 +1015,8 @@ class Glm53Model:
                 q_abs = self.dcp.gather_q(q_abs)
                 q_pe = self.dcp.gather_q(q_pe.contiguous())
             partial, lse = self._sparse_mla(q_abs, q_pe, latent, slot_indices,
-                                            slot_lens, want_lse=True)
+                                            slot_lens, want_lse=True,
+                                            target_verify=target_verify)
             attn = self.dcp.merge_attention(partial, lse, slot_lens)
         elif slot_range is not None:
             # 单独的数值验证接口：本 rank 只对本区间的槽位做注意力，返回 out/LSE。
@@ -1018,7 +1032,8 @@ class Glm53Model:
             return self._sparse_mla(q_abs, q_pe.contiguous(), latent, local, counts,
                                     want_lse=True)
         else:
-            attn = self._sparse_mla(q_abs, q_pe.contiguous(), latent, slot_indices, slot_lens)
+            attn = self._sparse_mla(q_abs, q_pe.contiguous(), latent, slot_indices, slot_lens,
+                                    target_verify=target_verify)
         if return_pre_proj:
             return attn
         out = torch.einsum("thk,hkv->thv", attn, layer.w_vc).to(torch.bfloat16)
@@ -1125,7 +1140,8 @@ class Glm53Model:
         lse.masked_fill_(empty[:, None], float("-inf"))
         return out, lse
 
-    def _sparse_mla(self, q_abs, q_pe, latent, slot_indices, slot_lens, want_lse=False):
+    def _sparse_mla(self, q_abs, q_pe, latent, slot_indices, slot_lens, want_lse=False,
+                    target_verify=False):
         # 每行 query 独立成 batch：无需 gather，且头数可随 TP 切分。
         import torch as _torch
 
@@ -1133,7 +1149,10 @@ class Glm53Model:
             # 实验后端只覆盖 DCP decode，仍要求已经过了 owner filtering/左紧凑。
             # prefill 使用下面的原路径；不是把 q8 后端冒充为 BF16 FA3。
             return self._sparse_mla_fa3_decode(q_abs, q_pe, latent, slot_indices, slot_lens)
-        if os.environ.get("GLM53_FLASHMLA") == "1":
+        if os.environ.get("GLM53_FLASHMLA") == "1" and not target_verify:
+            # FlashMLA 当前只在 target_verify 的运行路径出现过与同拓扑 greedy
+            # 分叉；独立 FlashInfer DCP 验证是参照。不经 env 静默回退，而是由
+            # 明确的 target_verify 分流保留其它层的 FlashMLA 性能。
             return self._sparse_mla_flashmla(q_abs, q_pe, latent, slot_indices,
                                              slot_lens, want_lse)
         rows, k = slot_indices.shape

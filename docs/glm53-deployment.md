@@ -1371,3 +1371,82 @@ CUPTI 计时偏差。量它需要给引擎循环加**默认关闭**的逐步计�
 
 日志：`tmp/glm53-opt/c16-steptrace3.run.log`（含逐 step 统计）、
 `tmp/glm53-opt/c16-chunk16k.run.log`（大块负结果）。
+
+## 二十、TP4×PP2×DCP4 + 单步 MTP：服务接入与支持边界（未完成性能交付）
+
+本节记录的是从以往的“独立 PP2×DCP4×MTP 模型测试”走向真实 HTTP 服务所增加的
+代码与已验证证据。**它不等于 c8/c16 SLO 或 SGLang parity 达标**。此前的交付候选是
+TP8×DCP8 单段；这里的目标是用户明确要求的 **TP4×PP2×DCP4 + MTP**。
+
+### 20.1 当前实现范围
+
+- `configs/glm53-pp2-dcp4-mtp.yaml`：`pp_size=2`、`tp_size=4`、`dcp_size=4`、
+  `split_layer=41`、`speculative_width=2`、`decode_cuda_graph=false`。
+- 单步 **MTP/top-k=1**：一次 target verify 计算当前 token 与一个草稿 token，
+  最多退休两个输出 token（接受的草稿 + target bonus token）。暂不实现多步
+  tree draft 或更宽的 top-k。
+- C++ `BatchPlan.speculative_widths` 记录每请求的验证宽度；`finish` 接收尾部
+  `-1` padding，首个拒绝位仅输出 target 修正 token。被拒绝的后续草稿会
+  回滚 `cursor` 与 `issued`；EOS/API max_tokens 会截断后续输出，不能续发草稿。
+- MTP 在当前新 token 的位置 `p+1` 做 RoPE 并写入 draft KV/index-K。调度器为此
+  额外预留一个 slack 物理槽，但不把它计入已接受历史或可见窗口。
+  请求到 EOS 或输出达到限额时不再构造无后续用途的草稿。
+- 温度采样使用 `chain_speculative_sampling`（``rejection_sample``）而不是拿两个
+  相互独立的随机采样结果比较。当前支持的请求采样参数是 **`top_k=0`、`top_p=1`**；
+  其它筛选参数会显式拒绝，不静默改变目标分布。
+- 只有尾段持有 MTP 层。头段和尾段的两类结果都要传递：一是已接受的 token，
+  二是**下一轮** `next_draft_tokens`。socket 读消息只由头段 rank0 做，
+  **但草稿同步与主 token 广播一样必须由首段所有 rank 执行**。否则第一段会把
+  上一轮残留草稿喂给当前 verify，造成 rank 间分支不一致。
+- `GLM53_FLASHMLA=1` 时 FlashMLA verify 曾出现与同拓扑 greedy 的分叉，当前
+  引擎对此显式 fail-fast，要求对于此配置设置 `GLM53_FLASHMLA=0`，走已经接线的
+  FlashInfer 路径。没有用静默回退把未验证路径当成正确实现。
+- 当前 target verify 是 eager；开启之前 TP8 单段的 decode graph 会在启动时拒绝，
+  不能把图接口直接套给可变接受数与草稿 KV 生命周期。
+
+### 20.2 已做的数值/协议验证
+
+- C++ CPU scheduler：`test_scheduler` 通过，含原有测试以及接受两个 token、拒绝回滚、
+  尾部宽度 1、EOS 截断。
+- `tests/correctness/glm53_mtp_service_unit.py` + `tests/correctness/glm53_pp_mtp_worker_unit.py`
+  共 9 项通过（含 GPU env）：单行 draft 的 `ks/ke`、prompt 预热切片与物理页映射、
+  PP next-token 重建、首段 rank0 与**非 0 rank** 的草稿提交、temperature 接受与后续
+  草稿、以及非 0 rank 的 EOS/广播类型契约。
+- `tests/correctness/test_speculative_sampling.py`：3 项通过，覆盖草稿接受、拒绝后
+  的 residual token 和 bonus token。
+- 真实权重/HTTP smoke 已复现正确的首段 token：`12089, 13, 31008, 504`，
+  并确认 prompt 首个 token 不受 MTP 影响，首段四个 rank 收到同一份草稿；
+  同时已修复 rank 间草稿差异导致的 verify 卡住。
+- 同一 PP2+TP4+DCP4 模型级参照和 HTTP 服务的逐步实验仍有数值边界：
+  FlashInfer 全局后端下，当前 32-token 对照不是完整逐 token 一致。
+  例如一次实际 greedy/MTP 对照的前 14/16 token 相同，而第 14、15 项不同；
+  后端与历史 Frozen 参考值不同也会影响对照，**不能拿历史 REFERENCE 列表冒充
+  当前后端或当前拓扑基线**。这一条必须在下一轮数值验收继续审查，不能描述为
+  “全套逐 token 一致已通过”。
+- **最新真实 HTTP 并发验证**：`glm53_mtp_http_check.py --concurrency 4 --tokens 16
+  --temperature 1.0` **4/4 正常完成**，每个请求生成 16 token，输出与终止原因可复核。
+  经独立 Pi 只读审查后还修正了：`draft.ke` 必须包含该请求的 `ks` 起点；MTP 预热
+  的 RoPE 逻辑位置与物理 `write_rows` 分离；草稿下一位置必须经 `pack_slots` 映回
+  物理页表（不能把 `write_rows+1` 当成必然连续）；非 0 rank 用广播后的 next_tensor
+  而不是 Python 占位列表判断 EOS。
+  其它接口问题包括：多请求 MTP 预热必须同步切分 `positions/ks/ke`；接受数列表
+  不能被 `result.lengths` 覆盖；`chain_speculative_sampling` 的 int32 输出必须在跨 rank
+  广播前转换为接收端的 int64；MTP 计划缺少验证宽度必须快速失败，不能空采样。
+- 原始记录：`tmp/glm53-opt/pp2-mtp-http-4-validation.json`（最近 4 个完成的请求）
+  以及 `tmp/glm53-opt/pp2-greedy-32.json`、`pp2-mtp-32.json`、FlashInfer greedy、
+  FlashInfer MTP 与旧模型级脚本日志。上述协议/功能验证**仍不等同于**完整数值或性能验收。
+
+### 20.3 明确的未完成项
+
+- **没有完成 FlashMLA target_verify 的数值验收**；目前只用显式 FlashInfer 路径。
+- **没有 PP2+MTP decode CUDA Graph**；wrap verify/接受/草稿的固定形状与 KV 生命周期
+  仍是必须完成的核心工作，不能拿来直接复用已有 TP8 单行 decode 图。
+- **没有统一 backend/target_verify 的逐 token 数值证明**：不能把首几个 token 一致
+  或单个消息成功等同于完整数值与接受率验收。
+- **没有本轮目标拓扑的 c8/c16、200 请求、OSL 上限 1024 的可接受性能数据**。
+  不能拿此前 TP8+不带 MTP 或独立模型级 trace 数字作为此配置的交付结论。
+- 本轮的主要推进是 C++/engine/PP 三段接口闭环，不能固化为最终性能版。
+
+下一步必须依次完成：(a) 统一后端与当前拓扑的新基线并闭环数值差异；(b) 接受率
+与并发温度验证；(c) PP 段的 verify graph 与 host/PP payload 最小化；(d) 再跑同一
+workload 的 c8/c16 和 SGLang 对照。没有这些证据就不应标记 PP2+MTP 交付完成。
