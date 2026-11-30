@@ -1450,3 +1450,63 @@ TP8×DCP8 单段；这里的目标是用户明确要求的 **TP4×PP2×DCP4 + MT
 下一步必须依次完成：(a) 统一后端与当前拓扑的新基线并闭环数值差异；(b) 接受率
 与并发温度验证；(c) PP 段的 verify graph 与 host/PP payload 最小化；(d) 再跑同一
 workload 的 c8/c16 和 SGLang 对照。没有这些证据就不应标记 PP2+MTP 交付完成。
+
+### 二十一、Codex 并行优化落地与真实测量（2026-11-30）
+
+本轮在 yicloud 的 H200 节点上配置 Codex 0.172.0，使用内网
+`https://maas.yicloud.com.cn/v1` 的 `deepseekv4.1-flash`，以 `/responses` 协议跑
+只读工具调用和并行 worker；密钥只在权限 600 的独立环境文件，不进入仓库。三个
+worker 各自在独立 Git worktree 中修改，公共记录在
+`AgentInfer-nvidia-team/chat_room.md`。
+
+### 21.1 合并内容
+
+- **批量 MTP**：verify 的宽度 1/2、greedy/温度分组后一次采样；接受行、回滚行由
+  设备端 gather；多请求 draft 的 positions/ks/ke/write_rows 一次构造、一次 MTP
+  前向、一次采样、一次广播；`replace_tokens` 改一次 scatter。宽度 1 的温度路径
+  必须继续传 `top_p/top_k`（本轮审查发现并修正，不能只传 temperature）。
+- **PP2 传输**：socket 边界改为 `PPX1` 自描述帧（20B 头 + msgpack metadata + 原始
+  tensor 字节），`sendmsg`/`recv_into`，forward/sample 的 hidden、top-k、lens、
+  draft token 固定 schema；段内 fanout 改 typed tensor broadcast；去掉 RETIRE
+  的重复等待。旧帧保留兼容解码与 `PP_LEGACY_WIRE=1` 回退。
+- **eager paged MQA**：按每行 `ks/ke` 从 `pack_slots` 构造真实物理页表，覆盖
+  非连续页、多请求、prefill/decode 混批和 MTP `ks` 偏移；显式
+  `GLM53_EAGER_PAGED_MQA=1` 才开启，不能与 decode CUDA graph 同时开启（引擎构造
+  时直接拒绝）。固定 quota 图路径保持不变。
+
+### 21.2 门禁与真实服务结果
+
+CPU/单卡门禁（均实际复跑）：
+
+| 门禁 | 结果 |
+|---|---|
+| paged 页表 CPU（非连续页、多请求、MTP ks 偏移） | 通过 |
+| paged 单卡 logits/top-k 数值 | 通过；logits 与 dense 逐位一致 |
+| MTP CPU 批量 vs 逐请求 | 11 项通过（含宽度 1 top_p/top_k 回归） |
+| MTP 单卡 GPU 单测 | 3 项通过 |
+| PPX1 CPU socket | 8 项通过（旧帧兼容、截断、schema、accept 位置） |
+| profile hook self-test | 28 个 hook、4 个 collective 通过 |
+
+真实 PP2×TP4×DCP4+单步 MTP 服务，输入 81920（73728 共享前缀 + 8192 随机尾）、
+2 请求、greedy、OSL 32：
+
+| 路径 | TTFT p90 | TPOT p90 | 输出吞吐 |
+|---|---:|---:|---:|
+| 合并后 dense | 15389 ms | **222.57 ms** | 1.99 tok/s |
+| `GLM53_EAGER_PAGED_MQA=1` | 22853 ms | **221.12 ms** | 1.56 tok/s |
+
+结论：
+
+- **SLO 仍未达成**（TPOT 目标 `<50ms`，TTFT `<5000ms`）；paged 路径相对 dense
+  只有约 1% 的 TPOT 改善，不能据此宣称性能交付。
+- 受控单请求 greedy 三次重复，dense 与 paged 输出**逐 token 完全相同**。同一
+  dense 服务 4 并发重复运行本身也会因动态批形状改变输出；因此 4 并发的 token
+  分歧不能单独归咎于 paged，但也不能把 4 并发当成“逐 token 一致”的证据。
+- 4 并发、temperature=1.0、16 token 的真实 MTP 请求（合并后的批量 MTP + PPX1）
+  4/4 完成；paged 路径同样 4/4 完成。
+- 真实服务的 idle gloo 超时（1800s）暴露于本轮长审查等待，说明长空闲服务需要
+  keepalive 或在评测前 fresh start；不允许把 idle 超时误判为模型数值错误。
+
+下一步优先级：先用 fresh service + 立即压测的 `GLM53_STEP_TRACE` 定量两段 forward
+与 SAMPLE/RETIRE 等待，再决定 PP 流水或 MTP verify 的下一项；不能以本轮 1% 的
+paged 收益替代 SLO 验收。

@@ -586,8 +586,12 @@ class Glm53Model:
         visible = (ctx.ks, ctx.ke)
         slots, lens, full = carry
         extra = getattr(self, "extra_layers", None) or {}
-        # paged indexer 只在固定 quota 的纯 decode 图中启用；prefill/混合批次仍走
-        # 现有 dense gather，避免把逐 token 变化的 block table 混进来。
+        # 固定 quota 的纯 decode 图沿用图内页表；eager/MTP 则在 build_plan 中
+        # 按每行 ks/ke 从 pack_slots 构造真实物理页表，prefill/decode 可混批。
+        if getattr(self, "index_kv", None) is None:
+            from agent_infer.kernels import glm53_paged_mqa
+
+            glm53_paged_mqa.ensure_eager_index(self, index_k)
         paged = (self._paged_index_meta(ctx, x.shape[0])
                  if getattr(self, "index_kv", None) is not None else None)
         for i in range(start, end):
@@ -800,22 +804,33 @@ class Glm53Model:
         return self._mqa_logits(q_fp8, packed_k, packed_scale, weights, ks, ke)
 
     def _paged_index_meta(self, ctx, rows):
-        # 仅图内的固定 quota 布局满足每请求连续 quota 槽位；其余情况回退 dense。
-        quota = getattr(ctx, "paged_quota", None)
-        if quota is None or rows <= 0 or ctx.pack_slots.numel() != rows * quota:
+        if rows <= 0 or getattr(ctx, "pack_slots", None) is None:
             return None
         page = self._paged_page
-        assert page == 64 and quota % page == 0, "paged MQA 只支持 64-token 页"
-        block_table = (ctx.pack_slots.view(rows, quota)[:, ::page] // page).to(
-            torch.int32).contiguous()
-        lengths = (ctx.ke - ctx.ks).to(torch.int32)
-        context_lens = lengths.view(rows, 1)
-        from agent_infer.kernels.fp8_blockwise import _deep_gemm
+        assert page == 64, "paged MQA 只支持 64-token 页"
+        quota = getattr(ctx, "paged_quota", None)
+        if quota is not None:
+            # 图内固定 quota 布局：每请求独占连续 quota 槽位，页表可静态切片。
+            if ctx.pack_slots.numel() != rows * quota:
+                return None
+            assert quota % page == 0, "paged MQA quota 必须是 page_size 的整数倍"
+            block_table = (ctx.pack_slots.view(rows, quota)[:, ::page] // page).to(
+                torch.int32).contiguous()
+            lengths = (ctx.ke - ctx.ks).to(torch.int32)
+            context_lens = lengths.view(rows, 1)
+            from agent_infer.kernels.fp8_blockwise import _deep_gemm
 
-        deep_gemm, _ = _deep_gemm()
-        schedule = deep_gemm.get_paged_mqa_logits_metadata(
-            context_lens, page, self._paged_num_sms)
-        return block_table, context_lens, lengths, schedule, quota
+            deep_gemm, _ = _deep_gemm()
+            schedule = deep_gemm.get_paged_mqa_logits_metadata(
+                context_lens, page, self._paged_num_sms)
+            return ("quota", block_table, context_lens, lengths, schedule, quota)
+        # eager：每行 ks/ke 指向真实 packed 物理槽位；MTP draft 的 ks 可以落在
+        # 整批 pack_slots 的中间，因此不能把 pack_starts 当作逻辑零列。
+        from agent_infer.kernels import glm53_paged_mqa
+
+        plan = glm53_paged_mqa.build_plan(
+            ctx.ks, ctx.ke, ctx.pack_slots, page, self._paged_num_sms)
+        return ("eager", plan)
 
     def _index_topk_paged(self, layer, x_norm, q_lora, positions, paged, index_kv):
         # SGLang 生产 DSA indexer 的 paged MQA 路径：直接在 page-major 的
@@ -824,9 +839,14 @@ class Glm53Model:
 
         from agent_infer.kernels.fp8_blockwise import _deep_gemm
 
-        block_table, context_lens, lengths, schedule, quota = paged
         q_fp8, weights = self.index_projection(layer, x_norm, q_lora, positions)
         page = self._paged_page
+        if paged[0] == "eager":
+            from agent_infer.kernels import glm53_paged_mqa
+
+            return glm53_paged_mqa.index_topk_paged(
+                paged[1], q_fp8, weights, index_kv, page, self.config["index_topk"])
+        _, block_table, context_lens, lengths, schedule, quota = paged
         dim = self.config["index_head_dim"]
         kv = index_kv.view(index_kv.shape[0], page, 1, dim + 4)
         deep_gemm, _ = _deep_gemm()

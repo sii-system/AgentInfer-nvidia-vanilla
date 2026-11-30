@@ -28,6 +28,11 @@ class Glm53Engine(Engine):
             assert os.environ.get("GLM53_FLASHMLA", "0") == "0", (
                 "PP2+TP4+DCP4+MTP 必须显式设置 GLM53_FLASHMLA=0："
                 "FlashMLA verify 当前未达到同拓扑 greedy 对照")
+        if os.environ.get("GLM53_EAGER_PAGED_MQA") == "1":
+            # eager 页表每步从动态 ks/ke 建 plan，含主机同步，不能进入 CUDA graph。
+            # 在引擎构造时直接拒绝，避免 graph warmup 后才懒分配、捕获到空页表。
+            assert not config.get("decode_cuda_graph", False), (
+                "GLM53_EAGER_PAGED_MQA=1 不能与 decode_cuda_graph 同时开启")
         # 支持由 profiler 派生 Engine 直接构造；rank_worker 已绑定时此处幂等。
         torch.cuda.set_device(rank)
         self.start_layer = config.get("start_layer", 0)
@@ -269,14 +274,25 @@ class Glm53Engine(Engine):
         # 主 token 沿用最近一个接受的 token；下一轮加入的是上一轮 MTP 的草稿。
         tokens = torch.where(ctx.tokens < 0,
                              self.last_sampled_tokens[ctx.sources], ctx.tokens)
-        if self.speculative_width <= 1:
+        widths = ctx.speculative_widths
+        if self.speculative_width <= 1 or not widths:
             return tokens
+        # 多请求一次 scatter：每个 width>1 请求的第 2..width 行填入上一轮草稿。
+        # 行号来自主机 plan.sample_rows，不读设备端 sample_rows，避免同步。
+        rows, slots, cols = [], [], []
         offset = 0
-        for slot, width in zip(ctx.plan.sample_slots, ctx.speculative_widths):
-            rows = ctx.sample_rows[offset + 1:offset + width]
-            if rows.numel():
-                tokens[rows] = self.last_draft_tokens[slot, :rows.numel()]
+        for slot, width in zip(ctx.plan.sample_slots, widths):
+            for j in range(1, width):
+                rows.append(ctx.plan.sample_rows[offset + j])
+                slots.append(slot)
+                cols.append(j - 1)
             offset += width
+        if rows:
+            device = tokens.device
+            row_t = torch.tensor(rows, dtype=torch.int64, device=device)
+            slot_t = torch.tensor(slots, dtype=torch.int64, device=device)
+            col_t = torch.tensor(cols, dtype=torch.int64, device=device)
+            tokens[row_t] = self.last_draft_tokens[slot_t, col_t]
         return tokens
 
     @staticmethod
@@ -293,25 +309,21 @@ class Glm53Engine(Engine):
         return next_tokens
 
     def _draft_context(self, ctx, row):
-        # MTP 是一行 draft，但可见窗口仍是请求的全历史。plan 中其它请求的
-        # 元数据原样复用，只有当前行的位置/写地址变为局部局部 row。
+        # 单行草稿上下文；与批量化路径共用同一套页表回映，避免两处漂移。
+        # 主模型最后一行 hidden 属于 p，新采样 token 属于 p+1；RoPE/latent/index
+        # 都写在 p+1，调度器只为下一次验证保留该 slack 页。
+        from agent_infer.runtime.engine.glm53_mtp_batch import draft_metadata
+
+        row_t = torch.tensor([row], dtype=torch.int64, device=ctx.positions.device)
+        positions_draft, ks_draft, ke_draft, write_rows = draft_metadata(
+            ctx.positions, ctx.ks, ctx.pack_slots, row_t)
         values = dict(vars(ctx))
-        # 与 SGLang/独立 MTP 检查一致：主模型最后一行 hidden 属于 p，
-        # 当前新采样的输入 token 属于 p+1。MTP 的 RoPE、latent 与 index 写在
-        # p+1；调度器只为下一次验证保留该 slack 页，不会把它当已接受 token。
-        new_position = ctx.positions[row] + 1
-        # p+1 未必与 p 物理相邻：页边界、空闲页复用或非零前缀命中时，
-        # 都要用公开页表再映回物理槽位，而不是把 write_rows 简单加一。
-        slot_index = ctx.ks[row] + new_position
-        if not 0 <= int(slot_index) < ctx.pack_slots.numel():
-            raise IndexError(f"MTP 草稿位置超出本请求页表: packed={int(slot_index)}")
-        write_row = ctx.pack_slots[slot_index].to(torch.int64)
         values.update(
-            positions=new_position.view(1),
-            write_rows=write_row.view(1),
-            ks=ctx.ks[row:row + 1],
-            ke=(ctx.ks[row] + new_position + 1).to(torch.int32).view(1),
-            sample_rows=torch.tensor([0], dtype=torch.int64, device=ctx.positions.device),
+            positions=positions_draft,
+            write_rows=write_rows,
+            ks=ks_draft,
+            ke=ke_draft,
+            sample_rows=torch.zeros(1, dtype=torch.int64, device=ctx.positions.device),
             plan=SimpleNamespace(sample_rows=[0]),
             # index_topk_for_context 会按 prompt 的行分组；MTP draft 只有一行，
             # 必须显式恢复单行元数据，不能沿用大 prompt 的 request_indptr。
@@ -352,122 +364,175 @@ class Glm53Engine(Engine):
 
     @torch.inference_mode()
     def _sample_spec(self, ctx):
-        from agent_infer.kernels.speculative_sampling import rejection_sample
+        from agent_infer.kernels.speculative_sampling import rejection_sample, sample_step
+        from agent_infer.runtime.engine.glm53_mtp_batch import (
+            accepted_rows, draft_context, draft_metadata, needs_draft_mask, row_offsets)
 
         assert self.model.mtp_layer is not None, "MTP 尾段没有加载草稿层"
-        if len(ctx.speculative_widths) != len(ctx.plan.sample_slots):
+        widths = ctx.speculative_widths
+        slots = ctx.plan.sample_slots
+        if len(widths) != len(slots):
             raise ValueError("MTP 计划缺少逐请求验证宽度，不能静默退化为 token 退休")
-        sampled, next_tokens, accepted_rows, temperatures, lengths = [], [], [], [], []
-        if os.environ.get("GLM53_TRACE") and self.rank == 0:
-            print(f"MTPVERIFY widths={ctx.speculative_widths} "
-                  f"sample_rows={ctx.plan.sample_rows} "
-                  f"engine_width={self.speculative_width} "
-                  f"candidates={self.last_draft_tokens[ctx.plan.sample_slots].tolist()}", flush=True)
-        offset = 0
-        for index, (slot, width) in enumerate(zip(ctx.plan.sample_slots,
-                                                 ctx.speculative_widths)):
-            rows = ctx.sample_rows[offset:offset + width]
-            logits = ctx.logits[offset:offset + width]
-            if os.environ.get("GLM53_TRACE") and self.rank == 0 and width > 1:
-                print(f"MTPVERIFY slot={slot} rows={rows.tolist()} "
-                      f"logits={tuple(logits.shape)} draft={self.last_draft_logits[slot] is not None}",
-                      flush=True)
-            temperature = ctx.plan.temperature[index]
-            top_p, top_k = ctx.plan.top_p[index], ctx.plan.top_k[index]
-            temperatures.append(temperature)
-            if temperature == 0:
-                # 逐位标量比较只决定接受数，草稿仍来自上一轮保存的 MTP 结果。
-                target = logits.argmax(-1)
-                accepted = 1
-                for i in range(width - 1):
-                    if int(target[i]) != int(self.last_draft_tokens[slot, i]):
-                        break
-                    accepted += 1
-                tokens = []
-                for i in range(accepted):
-                    tokens.append(int(self.last_draft_tokens[slot, i])
-                                  if i < accepted - 1 and i < width - 1 else int(target[i]))
-                tokens += [-1] * (width - len(tokens))
-                sampled.extend(tokens)
-                next_tokens.append(tokens[accepted - 1])
-                length = accepted
-            elif width == 1:
-                if self.rank == 0:
-                    params = [torch.tensor([value], dtype=dtype, device="cuda")
-                              for value, dtype in ((temperature, torch.float32),
-                                                   (top_p, torch.float32), (top_k, torch.int32))]
-                    next_token = sample(logits, *params)
-                    sampled_token = int(next_token[0])
-                else:
-                    next_token = torch.zeros(1, device="cuda", dtype=torch.int64)
-                    sampled_token = 0
-                sampled.append(sampled_token)
-                next_tokens.append(sampled_token)
-                length = 1
-            else:
-                # SGLang chain_speculative_sampling 语义：草稿分布先接受/拒绝，
-                # 第一个拒绝位置由 target residual 分布采样，不能拿独立 sample 比较。
-                assert top_k in (0, logits.shape[-1]) and top_p >= 1.0, (
-                    "MTP rejection sampling 当前要求 top_k=0、top_p=1，不能静默改变目标分布")
-                assert self.last_draft_logits[slot] is not None, (
-                    "首次 MTP verify 之前必须先从 prompt 最后一个 hidden 生成草稿")
-                draft_logits = self.last_draft_logits[slot][:width - 1]
-                target_probs = torch.softmax(logits / max(temperature, 1e-5), -1).unsqueeze(0)
-                draft_probs = torch.softmax(draft_logits / max(temperature, 1e-5), -1).unsqueeze(0)
-                draft_ids = self.last_draft_tokens[slot, :width - 1].unsqueeze(0)
-                if self.rank == 0:
-                    result = rejection_sample(draft_ids, target_probs, draft_probs)
-                    # FlashInfer 的 chain API 返回 int32；必须在广播前统一成
-                    # 其它 rank 的 int64 接收布局，不能在汇合之后才改 dtype。
-                    tokens, accepted_lengths = result.tokens.to(torch.int64), result.lengths
-                else:
-                    tokens = torch.zeros((1, width), device="cuda", dtype=torch.int64)
-                    accepted_lengths = torch.zeros(1, device="cuda", dtype=torch.int32)
-                if self.world > 1:
-                    dist.broadcast(tokens, group_src=0, group=self.group)
-                    dist.broadcast(accepted_lengths, group_src=0, group=self.group)
-                tokens = tokens[0].to(torch.int64)
-                length = int(accepted_lengths[0])
-                sampled.extend(tokens.tolist() + [-1] * (width - len(tokens)))
-                next_tokens.append(int(tokens[length - 1]))
-            accepted_rows.append(int(rows[length - 1]))
-            lengths.append(length)
-            offset += width
-        ctx.pending_sampled = sampled
-        next_tensor = torch.tensor(next_tokens, dtype=torch.int64, device="cuda")
-        self.commit_sampled(ctx, next_tensor)
-        eos = set(self.config["model_config"]["eos_token_id"])
-        limits = getattr(ctx.plan, "sample_max_reached", [False] * len(accepted_rows))
-        for index, (slot, row) in enumerate(zip(ctx.plan.sample_slots, accepted_rows)):
-            # commit_sampled 会把 GPU next_tensor 广播给其它 rank；这里的
-            # Python next_tokens 在 width=1 时仍是占位值，不能用来决定 EOS。
-            if (int(next_tensor[index]) in eos or
-                    (limits[index] and lengths[index] >= ctx.speculative_widths[index])):
-                # 不会再有下一轮的请求不写 p+1；拒绝或仍有剩余额度时才需要草稿。
-                continue
-            self._prime_mtp(ctx, row)
-            next_id = next_tensor[index:index + 1]
-            draft_ctx = self._draft_context(ctx, row)
-            draft = self.model.mtp_forward(
-                ctx.hidden[row:row + 1], next_id, draft_ctx, self.latent,
-                self.index_k, self.index_scale)
-            self.last_draft_logits[slot] = draft
+        count = len(widths)
+        offsets = row_offsets(widths)
+        total = offsets[-1]
+        device = ctx.logits.device
+        sample_rows = ctx.sample_rows
+        temperatures = ctx.plan.temperature
+        eos_ids = self.config["model_config"]["eos_token_id"]
+
+        # 一次构造 packed 采样结果、每请求接受数与下一 token；不再逐 token 取标量。
+        sampled = torch.full((total,), -1, dtype=torch.int64, device=device)
+        lengths_all = torch.ones(count, dtype=torch.int64, device=device)
+        next_tensor = torch.empty(count, dtype=torch.int64, device=device)
+
+        def packed_positions(requests, width):
+            return [offsets[i] + j for i in requests for j in range(width)]
+
+        def req_index(requests):
+            return torch.tensor(requests, dtype=torch.int64, device=device)
+
+        def slot_index(requests):
+            return torch.tensor([slots[i] for i in requests], dtype=torch.int64, device=device)
+
+        width1 = [i for i, w in enumerate(widths) if w == 1]
+        width2 = [i for i, w in enumerate(widths) if w == 2]
+        if len(width1) + len(width2) != count:
+            raise ValueError(f"单步 MTP 只支持宽度 1/2: {widths}")
+        w1_greedy = [i for i in width1 if temperatures[i] == 0]
+        w1_sample = [i for i in width1 if temperatures[i] != 0]
+        w2_greedy = [i for i in width2 if temperatures[i] == 0]
+        w2_sample = [i for i in width2 if temperatures[i] != 0]
+
+        # --- 宽度 1：纯 decode，无草稿可验证 ---
+        if w1_greedy:
+            pos = torch.tensor(packed_positions(w1_greedy, 1), dtype=torch.int64, device=device)
+            token = ctx.logits.index_select(0, pos).argmax(-1)
+            sampled[pos] = token
+            next_tensor[req_index(w1_greedy)] = token
+        if w1_sample:
+            pos = torch.tensor(packed_positions(w1_sample, 1), dtype=torch.int64, device=device)
+            logits = ctx.logits.index_select(0, pos)
             if self.rank == 0:
-                if temperatures[index] == 0:
-                    draft_token = draft.argmax(-1)
-                else:
-                    params = [torch.tensor([value], dtype=dtype, device="cuda")
-                              for value, dtype in ((temperatures[index], torch.float32),
-                                                   (1.0, torch.float32), (0, torch.int32))]
-                    draft_token = sample(draft, *params)
+                temp = torch.tensor([temperatures[i] for i in w1_sample],
+                                    dtype=torch.float32, device=device)
+                # 宽度 1 也必须保留请求自己的 nucleus 截断；只传温度会把
+                # top_p<1/top_k>0 静默当成无截断，改变目标分布。
+                top_p = torch.tensor([ctx.plan.top_p[i] for i in w1_sample],
+                                     dtype=torch.float32, device=device)
+                top_k = torch.tensor([ctx.plan.top_k[i] for i in w1_sample],
+                                     dtype=torch.int32, device=device)
+                token = sample(logits, temp, top_p, top_k)
             else:
-                draft_token = torch.empty(1, device="cuda", dtype=torch.int64)
+                # 非 0 rank 的 token 只是占位；next 由 commit_sampled 广播覆盖，
+                # sampled 仅 rank0 的结果会回传 HTTP。
+                token = torch.zeros(len(w1_sample), dtype=torch.int64, device=device)
+            sampled[pos] = token
+            next_tensor[req_index(w1_sample)] = token
+
+        # --- 宽度 2 greedy：argmax 前缀接受，一次 Triton 收尾 ---
+        if w2_greedy:
+            pos = torch.tensor(packed_positions(w2_greedy, 2), dtype=torch.int64, device=device)
+            logits = ctx.logits.index_select(0, pos).view(len(w2_greedy), 2, -1)
+            draft_ids = self.last_draft_tokens[slot_index(w2_greedy), :1].to(torch.int64)
+            step = sample_step(logits, draft_ids=draft_ids)
+            sampled[pos] = step.tokens.reshape(-1)
+            lengths_all[req_index(w2_greedy)] = step.lengths.to(torch.int64)
+            next_tensor[req_index(w2_greedy)] = step.next_tokens
+
+        # --- 宽度 2 温度采样：chain rejection sampling，逐请求语义不变 ---
+        if w2_sample:
+            for i in w2_sample:
+                top_p, top_k = ctx.plan.top_p[i], ctx.plan.top_k[i]
+                assert top_k in (0, ctx.logits.shape[-1]) and top_p >= 1.0, (
+                    "MTP rejection sampling 当前要求 top_k=0、top_p=1，不能静默改变目标分布")
+                assert self.last_draft_logits[slots[i]] is not None, (
+                    "首次 MTP verify 之前必须先从 prompt 最后一个 hidden 生成草稿")
+            pos = torch.tensor(packed_positions(w2_sample, 2), dtype=torch.int64, device=device)
+            logits = ctx.logits.index_select(0, pos).view(len(w2_sample), 2, -1)
+            temp = torch.tensor([temperatures[i] for i in w2_sample],
+                                dtype=torch.float32, device=device).clamp_min(1e-5)
+            draft_logits = torch.stack(
+                [self.last_draft_logits[slots[i]][:widths[i] - 1] for i in w2_sample])
+            draft_ids = torch.stack(
+                [self.last_draft_tokens[slots[i], :widths[i] - 1] for i in w2_sample])
+            if self.rank == 0:
+                target_probs = torch.softmax(logits / temp.view(-1, 1, 1), -1)
+                draft_probs = torch.softmax(draft_logits / temp.view(-1, 1, 1), -1)
+                result = rejection_sample(draft_ids, target_probs, draft_probs)
+                # FlashInfer 的 chain API 返回 int32；广播前统一成 int64 接收布局。
+                tokens = result.tokens.to(torch.int64)
+                lengths = result.lengths.to(torch.int64)
+                nexts = result.next_tokens.to(torch.int64)
+            else:
+                tokens = torch.full((len(w2_sample), 2), -1, dtype=torch.int64, device=device)
+                lengths = torch.ones(len(w2_sample), dtype=torch.int64, device=device)
+                nexts = torch.zeros(len(w2_sample), dtype=torch.int64, device=device)
             if self.world > 1:
-                dist.broadcast(draft_token, group_src=0, group=self.group)
-            self.last_draft_tokens[slot, 0] = draft_token[0]
-        ctx.cpu_sampled.copy_(torch.tensor(sampled, dtype=torch.int64))
+                # 接受数决定回滚行与是否需要草稿，必须让所有 rank 一致；next 由
+                # 随后的 commit_sampled 广播，tokens 只 rank0 回传 HTTP。
+                dist.broadcast(lengths, group_src=0, group=self.group)
+            sampled[pos] = tokens.reshape(-1)
+            lengths_all[req_index(w2_sample)] = lengths
+            next_tensor[req_index(w2_sample)] = nexts
+
+        # 接受 token 的真实行号：全程设备端 gather，不读回主机。
+        rows_accepted = accepted_rows(offsets, lengths_all, sample_rows)
+
+        ctx.pending_sampled = sampled
+        self.commit_sampled(ctx, next_tensor)
+
+        # 唯一的 host 同步：只搬 count 个 bool，决定哪些请求还要写 p+1。
+        need = needs_draft_mask(next_tensor, lengths_all, widths,
+                                getattr(ctx.plan, "sample_max_reached", [False] * count),
+                                eos_ids)
+        need_list = need.tolist()
+        need_requests = [i for i in range(count) if need_list[i]]
+
+        if need_requests:
+            need_index = req_index(need_requests)
+            rows_need = rows_accepted.index_select(0, need_index)
+            is_decode = bool(ctx.plan.tokens) and all(t < 0 for t in ctx.plan.tokens)
+            if not is_decode:
+                # 只有含 prompt 的批次需要预热 MTP 历史；纯 decode 的 _prime_mtp
+                # 是 no-op，这里用主机 sample_rows 取行号，避免为预热读回设备标量。
+                for i in need_requests:
+                    self._prime_mtp(ctx, int(ctx.plan.sample_rows[offsets[i]]))
+            positions_draft, ks_draft, ke_draft, write_rows = draft_metadata(
+                ctx.positions, ctx.ks, ctx.pack_slots, rows_need)
+            if os.environ.get("GLM53_TRACE"):
+                slot_index_draft = ks_draft.to(torch.int64) + positions_draft
+                assert int(slot_index_draft.max()) < ctx.pack_slots.numel(), \
+                    "MTP 草稿位置超出本请求页表"
+            draft_ctx = draft_context(ctx.pack_slots, positions_draft, ks_draft,
+                                      ke_draft, write_rows, self.dcp is not None)
+            draft_logits = self.model.mtp_forward(
+                ctx.hidden.index_select(0, rows_need), next_tensor.index_select(0, need_index),
+                draft_ctx, self.latent, self.index_k, self.index_scale)
+            need_count = len(need_requests)
+            if all(temperatures[i] == 0 for i in need_requests):
+                draft_tokens = draft_logits.argmax(-1)
+            else:
+                temp = torch.tensor([temperatures[i] for i in need_requests],
+                                    dtype=torch.float32, device=device)
+                if self.rank == 0:
+                    draft_tokens = sample(draft_logits, temp, torch.ones_like(temp),
+                                          torch.zeros(need_count, dtype=torch.int32,
+                                                      device=device))
+                else:
+                    draft_tokens = torch.empty(need_count, dtype=torch.int64, device=device)
+            if self.world > 1:
+                dist.broadcast(draft_tokens, group_src=0, group=self.group)
+            self.last_draft_tokens[slot_index(need_requests), 0] = draft_tokens
+            for j, request in enumerate(need_requests):
+                self.last_draft_logits[slots[request]] = draft_logits[j:j + 1]
+
+        # pinned 目标 + non_blocking：D2H 与后续事件记录重叠，不再 H2D 重建。
+        ctx.cpu_sampled.copy_(sampled, non_blocking=True)
         if os.environ.get("GLM53_TRACE") and self.rank == 0:
-            print(f"MTPVERIFY sampled={sampled}", flush=True)
+            print(f"MTPVERIFY widths={widths} need={need_list} "
+                  f"sampled={sampled.tolist()} drafts={self.last_draft_tokens[slots].tolist()}",
+                  flush=True)
 
     @torch.inference_mode()
     def forward(self, plan):

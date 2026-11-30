@@ -523,7 +523,8 @@ MODEL_HOOKS = (
     ("lm_head_logits", "lm_head"),
 )
 DCP_HOOKS = ("gather_q", "local_public_kv", "merge_attention")
-PP_HOOKS = (("_send", "pp_send"), ("_recv", "pp_recv"), ("_broadcast", "pp_broadcast"))
+PP_HOOKS = (("_send", "pp_send"), ("_recv", "pp_recv"),
+             ("_broadcast_command", "pp_broadcast"))
 # merge_attention 现在只发一次 packed all_gather_into_tensor（不是两次 all_gather），
 # 所以这个集合同样要裁进计时表，否则层内 NCCL 在 collective 级看不到。
 COLLECTIVES = ("all_reduce", "all_gather", "all_gather_into_tensor", "broadcast")
