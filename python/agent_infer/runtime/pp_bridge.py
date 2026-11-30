@@ -234,8 +234,11 @@ class PPStage1Worker:
                     self.engine.sample(ctx)
                     tokens = self.engine.wait_result(ctx)
                     next_drafts = self.engine.draft_tokens_for_pp(ctx)
-                    pp_transport.validate_sample_reply(_plan_record(ctx.plan), tokens, next_drafts)
                     if self.rank == 0:
+                        # 非 0 rank 的温度采样 token 是占位值，只有 rank0 持有要回传
+                        # HTTP 的真实结果；不能在所有 rank 上校验或发送。
+                        pp_transport.validate_sample_reply(
+                            _plan_record(ctx.plan), tokens, next_drafts)
                         _send_sample_reply(self.link, batch, tokens, next_drafts, self.legacy_wire)
                 elif command["kind"] == "retire":
                     # SAMPLE 已在回传前 wait_result，RETIRE 再同步一次只会重复等待同一事件。
