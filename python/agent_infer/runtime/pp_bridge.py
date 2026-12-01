@@ -232,7 +232,8 @@ class PPStage1Worker:
                     self.contexts[batch] = ctx
                     if os.environ.get("GLM53_MTP_TRACE") == "1" and self.rank == 0:
                         ctx.done.synchronize()
-                        print(f"PPFWD tail={(time.perf_counter() - started) * 1000:.2f}",
+                        print(f"PPFWD ts={time.time_ns()} batch={batch} "
+                              f"tail={(time.perf_counter() - started) * 1000:.2f}",
                               flush=True)
                 elif command["kind"] == "sample":
                     ctx = self.contexts[batch]
@@ -251,7 +252,8 @@ class PPStage1Worker:
                         _send_sample_reply(self.link, batch, tokens, next_drafts, self.legacy_wire)
                     sent_at = time.perf_counter()
                     if os.environ.get("GLM53_MTP_TRACE") == "1" and self.rank == 0:
-                        print(f"MTPTRACE sample={(sampled_at - started) * 1000:.2f} "
+                        print(f"MTPTRACE ts={time.time_ns()} batch={batch} "
+                              f"sample={(sampled_at - started) * 1000:.2f} "
                               f"wait={(waited_at - sampled_at) * 1000:.2f} "
                               f"draft={(drafted_at - waited_at) * 1000:.2f} "
                               f"send={(sent_at - drafted_at) * 1000:.2f}", flush=True)
@@ -355,10 +357,14 @@ class PPStage0Worker(VanillaDPTPRankWorker):
                 sample_started = time.perf_counter()
                 _send(self.link, {"kind": "sample", "batch": batch})
                 sample_sent = time.perf_counter()
+                sample_sent_ts = time.time_ns()
                 reply = _recv(self.link)
                 sample_received = time.perf_counter()
+                sample_received_ts = time.time_ns()
                 if os.environ.get("GLM53_MTP_TRACE") == "1":
-                    print(f"S0SAMPLE send={(sample_sent - sample_started) * 1000:.2f} "
+                    print(f"S0SAMPLE ts_send={sample_sent_ts} "
+                          f"ts_recv={sample_received_ts} batch={batch} "
+                          f"send={(sample_sent - sample_started) * 1000:.2f} "
                           f"wait={(sample_received - sample_sent) * 1000:.2f}",
                           flush=True)
                 sampled = reply["tokens"]

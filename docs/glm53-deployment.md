@@ -1710,3 +1710,16 @@ B1 图服务、64 token 的稳定段：
 应测量/替换 PP 控制命令的 `broadcast_object_list`/round-trip，或者把 stage1 的
 图 replay 与 stage0 的下一步调度重叠。该 31ms 是 B1 TPOT 从 68ms 向 50ms 靠近的
 主要剩余空间。
+
+同一轮加入 `time.time_ns()` 跨进程时间戳后，B1 稳定段时间线为：
+
+- stage0 发出 sample 到 stage1 `forward` 开始：约 **19ms**，其中 stage0 自己的
+  forward 图约 16.7ms，属于同一请求的串行依赖；
+- stage1 tail 图：约 **15ms**；
+- tail 完成到 stage1 sample 开始：约 **12ms**；
+- sample：约 **4ms**。
+
+因此 stage0 的 51ms 等待并非单个网络 RPC：`19ms` 是 stage0 计算后 stage1 才拿到
+forward，`12ms` 是 stage1 等 sample 控制命令/进入下一步的空洞。下一步应优先把
+sample/retire 控制命令从 `broadcast_object_list` 换成轻量固定的 typed 广播，或让
+stage1 在 tail 结束后不等控制命令；继续优化 MTP draft 没有意义。
