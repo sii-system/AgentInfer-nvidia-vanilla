@@ -381,6 +381,10 @@ class PPStage0Worker(VanillaDPTPRankWorker):
                 self.accept(payload)
             plan = scheduler.next()
             assert plan.id == batch
+            # PPStage0Worker 覆盖了基类 execute；补回 StepTrace 的分类字段，
+            # 否则 prefill 会被误记成 decode。
+            self.plan_rows = len(plan.slots) if plan.slots else 0
+            self.plan_extend = any(token >= 0 for token in plan.tokens)
             if plan.slots:
                 ctx, carry = self.engine.forward_pp(plan)
                 self.current = ctx

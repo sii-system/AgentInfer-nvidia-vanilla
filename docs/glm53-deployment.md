@@ -1833,3 +1833,22 @@ profile 81920 prefill（chunk 大小、PP2 串行、共享前缀 cache 命中）
 
 注意：OSL 8 的 TPOT 被持续 prefill 打断，不能作为稳态 TPOT；但 TTFT 分布本身
 已经足以否定当前生产口径达标。
+
+### 21.18 prefill 占墙钟 93%：TTFT 的真实瓶颈
+
+修正 `PPStage0Worker` 覆盖 `execute` 后未设置 StepTrace 分类字段的问题，重新
+测量 16 请求、81920 输入、OSL8：
+
+| 指标 | 数值 |
+|---|---:|
+| 全部 step | 32 |
+| decode steps | 7，中位 215ms |
+| **prefill steps** | **25，中位 1324ms，p90 1693ms** |
+| **prefill 墙钟占比** | **93.3%** |
+| prefill forward_exec 中位 | 700ms |
+| prefill sample+retire 中位 | 613ms |
+| TTFT p90 | 37846ms |
+
+因此 36s TTFT 不是调度或 decode 图问题，而是 25 个约 1.3s 的 prefill chunk 串行
+占满墙钟。PP2 两段对同一 prefill 请求仍是串行 forward；下一步应在 prefill
+kernel/分块/PP 段间重叠或减少共享前缀重复计算上做优化，不能继续优化 decode 图。
