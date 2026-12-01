@@ -217,6 +217,7 @@ class PPStage1Worker:
                     break
                 batch = command["batch"]
                 if command["kind"] == "forward":
+                    started = time.perf_counter()
                     plan = _plan_from_record(command["plan"])
                     hidden = command["hidden"].to("cuda")
                     carry = (command["slots"].to("cuda"), command["lens"].to("cuda"),
@@ -229,17 +230,31 @@ class PPStage1Worker:
                         self.engine.config["model_config"]["index_topk"])
                     ctx, _ = self.engine.forward_pp(plan, hidden=hidden, carry=carry)
                     self.contexts[batch] = ctx
+                    if os.environ.get("GLM53_MTP_TRACE") == "1" and self.rank == 0:
+                        ctx.done.synchronize()
+                        print(f"PPFWD tail={(time.perf_counter() - started) * 1000:.2f}",
+                              flush=True)
                 elif command["kind"] == "sample":
                     ctx = self.contexts[batch]
+                    started = time.perf_counter()
                     self.engine.sample(ctx)
+                    sampled_at = time.perf_counter()
                     tokens = self.engine.wait_result(ctx)
+                    waited_at = time.perf_counter()
                     next_drafts = self.engine.draft_tokens_for_pp(ctx)
+                    drafted_at = time.perf_counter()
                     if self.rank == 0:
                         # 非 0 rank 的温度采样 token 是占位值，只有 rank0 持有要回传
                         # HTTP 的真实结果；不能在所有 rank 上校验或发送。
                         pp_transport.validate_sample_reply(
                             _plan_record(ctx.plan), tokens, next_drafts)
                         _send_sample_reply(self.link, batch, tokens, next_drafts, self.legacy_wire)
+                    sent_at = time.perf_counter()
+                    if os.environ.get("GLM53_MTP_TRACE") == "1" and self.rank == 0:
+                        print(f"MTPTRACE sample={(sampled_at - started) * 1000:.2f} "
+                              f"wait={(waited_at - sampled_at) * 1000:.2f} "
+                              f"draft={(drafted_at - waited_at) * 1000:.2f} "
+                              f"send={(sent_at - drafted_at) * 1000:.2f}", flush=True)
                 elif command["kind"] == "retire":
                     # SAMPLE 已在回传前 wait_result，RETIRE 再同步一次只会重复等待同一事件。
                     self.contexts.pop(batch)
@@ -337,8 +352,15 @@ class PPStage0Worker(VanillaDPTPRankWorker):
         elif command.operation == Operation.SAMPLE:
             assert self.current is not None
             if self.context.rank == 0:
+                sample_started = time.perf_counter()
                 _send(self.link, {"kind": "sample", "batch": batch})
+                sample_sent = time.perf_counter()
                 reply = _recv(self.link)
+                sample_received = time.perf_counter()
+                if os.environ.get("GLM53_MTP_TRACE") == "1":
+                    print(f"S0SAMPLE send={(sample_sent - sample_started) * 1000:.2f} "
+                          f"wait={(sample_received - sample_sent) * 1000:.2f}",
+                          flush=True)
                 sampled = reply["tokens"]
                 count = len(self.current.plan.sample_slots)
                 widths = self.current.plan.speculative_widths or [1] * count

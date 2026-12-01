@@ -1689,3 +1689,24 @@ c16、ISL 1024、OSL 64、greedy、fresh service：
 本结果仍是短上下文筛查；生产 config 未开启图，多请求图仍需
 `GLM53_PP_GRAPH_ALLOW_MULTI=1`。下一步优化 sample/MTP draft 或设计 padding，
 而不是继续增加图桶。
+
+### 21.11 B1 尾段分解：MTP draft 不是瓶颈，PP 控制往返有约 31ms 空洞
+
+给 `PPStage1Worker`/`PPStage0Worker` 加 `GLM53_MTP_TRACE=1`（默认关闭）后，
+B1 图服务、64 token 的稳定段：
+
+| 位置 | 实测 |
+|---|---:|
+| stage1 tail graph | 15.0 ms |
+| stage1 `engine.sample` | 4.1 ms |
+| stage1 wait_result | 0.01 ms |
+| stage1 `draft_tokens_for_pp` | 0.04 ms |
+| stage1 send reply | 0.12 ms |
+| stage0 S0SAMPLE send | 0.06 ms |
+| **stage0 S0SAMPLE wait** | **50.6–51.1 ms** |
+
+尾段实际计算/采样合计约 **19ms**，但 stage0 等回包 **约 51ms**，差约 **31ms**
+未落在 stage1 计时区间内。结论：继续优化 MTP draft（0.04ms）没有意义；下一步
+应测量/替换 PP 控制命令的 `broadcast_object_list`/round-trip，或者把 stage1 的
+图 replay 与 stage0 的下一步调度重叠。该 31ms 是 B1 TPOT 从 68ms 向 50ms 靠近的
+主要剩余空间。
