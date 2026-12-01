@@ -190,6 +190,7 @@ class PPStage1Worker:
         self.link = None
         self.rank = dist.get_rank() if dist.is_initialized() else 0
         self.contexts = {}
+        self.proactive = {}
         self.legacy_wire = os.environ.get("PP_LEGACY_WIRE") == "1"
 
     def _listen(self):
@@ -230,12 +231,46 @@ class PPStage1Worker:
                         self.engine.config["model_config"]["index_topk"])
                     ctx, _ = self.engine.forward_pp(plan, hidden=hidden, carry=carry)
                     self.contexts[batch] = ctx
-                    if os.environ.get("GLM53_MTP_TRACE") == "1" and self.rank == 0:
+                    proactive = bool(command.get("sample")) and bool(
+                        getattr(plan, "speculative_widths", None))
+                    if (
+                        os.environ.get("GLM53_MTP_TRACE") == "1"
+                        and self.rank == 0
+                        and not proactive
+                    ):
                         ctx.done.synchronize()
                         print(f"PPFWD ts={time.time_ns()} batch={batch} "
                               f"tail={(time.perf_counter() - started) * 1000:.2f}",
                               flush=True)
+                    if proactive:
+                        # forward 已带 sample=true：MTP decode 在 tail 图上直接采样，
+                        # 把结果提前放进 socket，stage0 的 SAMPLE 命令只需消费，
+                        # 不再多等一次控制往返。
+                        sample_started = time.perf_counter()
+                        self.engine.sample(ctx)
+                        sampled_at = time.perf_counter()
+                        tokens = self.engine.wait_result(ctx)
+                        waited_at = time.perf_counter()
+                        next_drafts = self.engine.draft_tokens_for_pp(ctx)
+                        drafted_at = time.perf_counter()
+                        if self.rank == 0:
+                            pp_transport.validate_sample_reply(
+                                _plan_record(ctx.plan), tokens, next_drafts)
+                            _send_sample_reply(self.link, batch, tokens, next_drafts,
+                                               self.legacy_wire)
+                        sent_at = time.perf_counter()
+                        self.proactive[batch] = (tokens, next_drafts)
+                        if os.environ.get("GLM53_MTP_TRACE") == "1" and self.rank == 0:
+                            print(f"PPPRE ts={time.time_ns()} batch={batch} "
+                                  f"sample={(sampled_at - sample_started) * 1000:.2f} "
+                                  f"wait={(waited_at - sampled_at) * 1000:.2f} "
+                                  f"draft={(drafted_at - waited_at) * 1000:.2f} "
+                                  f"send={(sent_at - drafted_at) * 1000:.2f}", flush=True)
                 elif command["kind"] == "sample":
+                    if batch in self.proactive:
+                        # forward 阶段已采样并回包；消费掉控制命令即可。
+                        self.proactive.pop(batch)
+                        continue
                     ctx = self.contexts[batch]
                     started = time.perf_counter()
                     self.engine.sample(ctx)

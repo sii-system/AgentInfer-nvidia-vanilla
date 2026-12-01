@@ -1723,3 +1723,23 @@ B1 图服务、64 token 的稳定段：
 forward，`12ms` 是 stage1 等 sample 控制命令/进入下一步的空洞。下一步应优先把
 sample/retire 控制命令从 `broadcast_object_list` 换成轻量固定的 typed 广播，或让
 stage1 在 tail 结束后不等控制命令；继续优化 MTP draft 没有意义。
+
+### 21.12 预先采样消除控制空洞：B1 TPOT p90 49.79ms
+
+把 MTP decode 的 forward 命令（已带 `sample=true`）在 stage1 上直接推进采样：
+tail 图完成后立即 `engine.sample` + `wait_result` + MTP draft，并把结果提前写回
+socket；stage0 随后的 SAMPLE 控制命令只消费已回包结果，不再触发第二次采样。
+
+短上下文 B1、ISL 1024、OSL 64、greedy、fresh service：
+
+| 指标 | 原 B1 图 | **proactive 图** |
+|---|---:|---:|
+| TTFT p90 | 733 ms | **733 ms** |
+| **TPOT p90** | 68.36 ms | **49.79 ms** |
+| TPOT mean | 66.37 ms | **49.70 ms** |
+| 输出吞吐 | 9.39 tok/s | **17.16 tok/s** |
+| step 中位 | 68.1 ms | **53.6 ms** |
+
+64-token 单请求输出与既有基线逐位相同。该结果仍是 **B1、短上下文、quota 4096**，
+不是 c8/c16 或 81920 长上下文验收；生产默认未开启图。下一步验证 proactive
+在 8/16 请求图和长上下文下是否保持正确与收益。
