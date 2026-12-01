@@ -1852,3 +1852,24 @@ profile 81920 prefill（chunk 大小、PP2 串行、共享前缀 cache 命中）
 因此 36s TTFT 不是调度或 decode 图问题，而是 25 个约 1.3s 的 prefill chunk 串行
 占满墙钟。PP2 两段对同一 prefill 请求仍是串行 forward；下一步应在 prefill
 kernel/分块/PP 段间重叠或减少共享前缀重复计算上做优化，不能继续优化 decode 图。
+
+### 21.19 prefill 单段 profile 与 FlashMLA prefill 负结果
+
+真实 4 卡 head 段、81920 prefill 的 phase profile（CUPTI 会放大绝对时间，只看
+相对结构）：
+
+- `model.forward_layers` 占绝对多数；
+- `mla` 约 2388ms/plan，其中 `sparse_mla` 约 2102ms，`mla_plan` 约
+  **1769ms**（host plan，每层约 43ms），`mla_run` GPU 仅约 282ms；
+- `moe` 约 162ms wall / 399ms GPU，indexer 约 127ms。
+
+因此 prefill 的主要异常不是 attention kernel，而是 **FlashInfer 每层重新 plan**。
+尝试用已有 FlashMLA 稀疏路径只替换 prefill（`GLM53_PREFILL_FLASHMLA=1`，
+`GLM53_FLASHMLA=0`，MTP verify 仍走 FlashInfer）：
+
+- c16 长输入 TTFT p90 短期降到 **28174ms**，prefill 中位 1324→972ms；
+- 但同一单请求 greedy 输出从基线
+  `[279,6722,315,…]` 变成 `[264,3283,429,…]`，数值错误。
+
+该优化已回退，不能保留。下一步必须实现一个**数值正确的 prefill plan 复用/
+SGLang prefill 路径**，不能靠 FlashMLA 的 decode 稀疏 kernel 冒充 prefill。
