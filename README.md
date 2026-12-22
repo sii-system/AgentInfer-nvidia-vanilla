@@ -11,61 +11,41 @@
 
 ## 项目特点
 
-这是一个**面向 Agent 特化开发的轻量 NVIDIA 推理引擎底座**。
+这是一个**面向 Agent 特化开发的轻量 NVIDIA 推理引擎底座**，提供通用前端、分组缓存与默认 DP/TP 异步执行链路；内置默认参考实现 `VanillaEngine`（Qwen3-0.6B 结构，默认随机权重）。全部非测试核心代码仅约 3,500 余行（不含参考实现更少），每个组件与基类都围绕 Agent 快速迭代与扩展而设计：
 
-全部非测试相关的核心代码仅有约3500余行（若不包括作为默认参考的Vanilla实现——Qwen3 0.6B将更少），但是每个组件与类都经过深思熟虑的选型与打磨。架构上以面向Agent迭代与拓展开发为理念，综合考量各大主流推理引擎在选型上的优缺点而设计。其特色包括：
-
-1. **简单但具备强大拓展性的架构设计**。代码虽少，但所有并行方式（DP TP EP PP CP等几乎一切并行方式及组合）与分离架构都可以通过各基类派生实现良好组织，避免臃肿的架构维护。（Vanilla仅派生了简单的`VanillaDPTPInstance`、`VanillaDPTPRankWorker`、`ContinuousBatchScheduler`类作为简单的典型Qwen3式、支持DPTP的朴素实现作为参考）
-
-2. **技术栈选型：**
-
-   - CPU调度侧与缓存元数据的维护等使用原生C++实现，`AgentInfer-nvidia-vanilla/cpp`，实现CPU侧管理与调度的极致性能，避免早早出现Host Bound
-
-   - Cuda运行时侧选用Torch，适合快速迭代，避免纯编译型运行时的繁杂维护，干扰Agent核心优化思路（实际上Torch CPU侧开销也基本能与纯C接近）；
-
-3. **支持 host 和 device 两种权重缓存**，缩短迭代时重启推理进程的权重加载时间。
+1. **简单且可扩展的架构设计**：代码精简，但主流并行方式（DP / TP / EP / PP / CP 及组合）与 PD 分离都可通过基类派生清晰组织，避免臃肿维护（Vanilla 仅派生了 `VanillaDPTPInstance`、`VanillaDPTPRankWorker`、`ContinuousBatchScheduler` 作为朴素 DPTP 参考）。
+2. **CPU/GPU 混合技术栈**：
+   - CPU 调度与缓存元数据维护使用原生 C++（`cpp/`），提供极致 Host 侧性能，避免早早出现 Host Bound；
+   - GPU 运行时选用 PyTorch，适合 Agent 快速迭代与验证，避免纯编译型运行时的维护负担干扰核心优化思路。
+3. **支持 Host / Device 双层权重缓存**：缩短每轮迭代重启推理进程的权重加载时间。
 
 ## 基础功能支持考量
 
-作为推理框架，会有各种对功能的支持
+作为推理框架，功能过多会导致代码臃肿、难以修改；功能过少又会导致 Agent 走弯路——两者都会拉低探索效率。**AgentInfer Vanilla 的取舍如下：**
 
-功能支持多会导致项目臃肿且难以拓展与更改；但功能支持少会导致Agent容易走多弯路；俩者都会导致探索效率低下。
+### 原生内置功能
 
-**AgentinferVanilla的考量：**
+1. 默认采用 **CPU/GPU 异步重叠**执行模型，让 Agent 聚焦 GPU 侧工程与算子优化。
+2. 默认开启 **Decode CUDA Graph**，为 Agent 提供清晰的图捕获参考；暂不内置复杂的 Prefill / 混合 Graph，留给 Agent 按目标模型与负载演进。
+3. KV Cache 在 GPU 侧同时支持 vLLM 式统一 Block 池与 SGLang 式分离池（默认 vLLM 式统一池 + `CacheGroup` 抽象，便于适配混合/线性注意力）；CPU 侧缓存元数据使用 C++ 实现的 **SGLang 式 Radix Tree**，适配现代 Agentic 负载。
+4. 投机采样已内置候选采样核与 Trace Replay 支持；GPU 侧前向与 draft 起草、多 token 返回及 CPU worker 协调留给 Agent 按目标模型实现。
 
-### 原生拥有功能：
+### 面向 Agent 自我改进的功能
 
-1. 默认使用Deepinfer式的**CPU、GPU异步重叠**，让Agent多关注在GPU侧的工程优化
+1. **RAM 与显存常驻权重缓存**：Host Weight Cache 在 RAM 中复用原始权重，Device Weight Cache 在 GPU 显存中复用已加载的各 rank 权重，大幅缩短每轮改动后重启服务的等待时间。[权重缓存用法](docs/weight_cache.md)
+2. **固定轨迹回放（Trace Replay）**：使用相同 prompt 与输出 token 序列进行改动前后 A/B 压测，保留真实前向与 GPU 采样，便于精确比较延迟与吞吐。[Trace Replay 用法](docs/trace_replay.md)
 
-2. 支持**decode cuda graph且默认开启**。为Agent提供cuda graph的实现参考，但不实现prefill及混合graph以避免项目复杂度，转而让Agent去实现
+### 待拓展功能
 
-3. kvcache方面，在GPU侧同时支持vllm式的统一式block池和sglang式的分离池，受vllm启发支持cachegroup且默认使用vllm式统一池，为特殊与混合注意力的高效实现打下基础；
+1. **PD 分离所需的 NIXL 基础组件**（开发中）。
 
-   在CPU侧的cache元数据维护使用SGlang式radixtree并以C++实现，适应现代agentic负载需求
+## 开发与构建
 
-4. 投机采样，已实现候选采样相关的内核与投机采样trace replay的支持；但是gpu端核心前向与draft起草、engine返回多token、cpu端的worker协调等仍需agent开发完成
-
-### 面向Agent自我改进的功能：
-
-1. **RAM 与显存常驻权重缓存。** Host weight cache 在 RAM 中复用原始权重，device weight cache 在 GPU 显存中复用已加载的各 rank 权重，缩短 Agent 每轮改动后重启服务的等待时间。 [权重缓存用法](docs/weight_cache.md)
-
-2. **固定轨迹回放（Trace Replay）。** 用相同的 prompt 和输出 token 序列对改动前后做 A/B 压测，保留真实的模型前向和 GPU 采样，便于比较延迟与吞吐。 [Trace Replay 用法](docs/trace_replay.md)
-
-### 待拓展支持的功能：
-
-1. **pd分离所必需的nixl基础组件**。当前正在开发中。
-
-## 项目介绍
-
-面向 Agent 特化开发的轻量 NVIDIA 推理引擎底座。提供通用前端、分组缓存，以及默认 DP/TP 异步执行链路；VanillaEngine 使用 Qwen3-0.6B 结构的 VanillaModel，默认随机权重。
-
-本仓库所有的一切组件代码及文档，Agent都可修改。但请阅读开发建议：
-
-开发前读 [编程说明](编程说明-必看.md)、[项目指导](项目构建指导v0_0必看.md)，按 [AGENTS.md](AGENTS.md) 进入模块。新增后端读 [扩展指南](docs/extending.md)。
+本仓库所有组件代码与文档，Agent 均可按需修改。开发前建议阅读 [编程说明](docs/coding-guide.md)、[项目架构指导](docs/architecture-guide.md)，并按 [AGENTS.md](AGENTS.md) 进入各模块；新增后端请参考 [扩展指南](docs/extending.md)。
 
 ### 构建
 
-准备 Python 3.11+、CMake 3.26+、Ninja、uv 和 libzmq 开发包。tokenizers-cpp 使用 [third_party/README.md](third_party/README.md) 指定的版本及依赖。通过 CMake `TOKENIZERS_DIR` 指定头文件和源码，`TOKENIZERS_LIBRARY_DIR` 可直接复用已有静态库。构建脚本接受 scikit-build-core 的 `CMAKE_ARGS`。
+准备 Python 3.11+（推荐 3.12，与 AgentInfer Team 对齐）、CMake 3.26+、Ninja、uv 和 libzmq 开发包。tokenizers-cpp 使用 [third_party/README.md](third_party/README.md) 指定的版本及依赖。通过 CMake `TOKENIZERS_DIR` 指定头文件和源码，`TOKENIZERS_LIBRARY_DIR` 可直接复用已有静态库。构建脚本接受 scikit-build-core 的 `CMAKE_ARGS`。
 
 ```bash
 mkdir -p tmp

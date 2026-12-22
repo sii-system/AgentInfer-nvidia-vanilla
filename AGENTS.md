@@ -2,7 +2,7 @@
 
 # 开发入口
 
-先阅读 [编程说明](编程说明-必看.md) 与 [项目指导](项目构建指导v0_0必看.md)。之后按任务选择下面的入口，不必一次读完整个项目。
+先阅读 [编程说明](docs/coding-guide.md) 与 [项目架构指导](docs/architecture-guide.md)。之后按任务选择下面的入口，不必一次读完整个项目。
 
 - 服务、进程、GPU 执行、模型和算子：[Python 入口](python/agent_infer/AGENTS.md)。
 - 请求路由、调度、缓存和实例编排：[C++ 入口](cpp/AGENTS.md)。
