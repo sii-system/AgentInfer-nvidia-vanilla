@@ -6,13 +6,8 @@
   <img src="docs/images/status.svg" alt="Status: In Development" width="363" height="35">
 </p>
 
-还在为使用VLLM、SGLANG等开源项目部署与调优你的业务模型时因为环境依赖复杂、门槛高、调试周期长、内容繁杂、难以二次开发而感到无心乏力吗？
+此项目为AgentInfer Team的子项目，是一个原生面向 agent 开发的轻量 NVIDIA 推理引擎，便于RSI快速迭代与扩展，支持共享权重缓存实现秒级启动。母项目[项目仓库](https://github.com/sii-system/AgentInfer-nvidia-team)
 
-准备好你的权重文件，确定你的英伟达硬件平台，准备好benchmark和一个baseline（当然也可以让Agent为你准备），在该工作目录下打开Codex、Claude、DSH、Pi等Harness，对AI说一句：
-
-> “基于此框架在八卡H200上部署该模型并探索并行架构，在这些指标上超越baseline”
-
-*（注：该框架仍在开发完善中，目前还缺少面向Agent的优化指南、实现建议、profile建议与skills，因此探索效率可能比较低）*
 
 ## 项目特点
 
